@@ -20,6 +20,7 @@ class ObjectHeap;
 #define SPECIAL_METHOD 3
 
 namespace darksjit { struct Program; }
+namespace darksllvm { struct Program; }
 
 class JVM_API StackFrame
 {
@@ -36,6 +37,10 @@ private:
 	bool static_method;
 	bool jit_checked;
 	const darksjit::Program *jit_program;
+	// LLVM tier: a compiled body driven from ExecuteLlvm.  It publishes its
+	// pc and operand depth through JitPoll before every helper call.
+	bool llvm_checked;
+	const darksllvm::Program *llvm_program;
 	// Set for frames driven by the lightweight JIT: a delegated bytecode must
 	// return to ExecuteJit after one instruction so it can resume its own pc
 	// map.  The default interpreter keeps dispatching inside ExecuteCode.
@@ -92,6 +97,12 @@ public:
 	lpClassLoader GetClassLoader() const { return class_loader; }
 	int GetInstructionPc() const { return last_pc; }
 
+	// LLVM tier helper, called from generated code at every back edge: it
+	// publishes the pc and operand depth into the frame (so the conservative
+	// scan and exception handlers see an exact state) and then runs the same
+	// prologue the interpreter uses for the target instruction.
+	int JitPoll(int *exit_pc, int *exit_op, int target_pc, int operand_index);
+
 private:
 
 	EventNotify ExecuteCode();
@@ -103,6 +114,8 @@ private:
 	EventNotify Interpret();
 
 	EventNotify ExecuteJit(const darksjit::Program *program);
+
+	EventNotify ExecuteLlvm(const darksllvm::Program *program);
 
 	U2 ReadU2();
 

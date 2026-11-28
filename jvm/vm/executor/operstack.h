@@ -195,6 +195,26 @@ public:
 		return index;
 	}
 
+	int capacity() const
+	{
+		return init_size;
+	}
+
+	// Used by the LLVM tier, which keeps the operand depth in a register and
+	// publishes it before every helper call.
+	void setIndex(int value)
+	{
+		if (value < 0)
+		{
+			value = 0;
+		}
+		if (value > init_size)
+		{
+			value = init_size;
+		}
+		index = value;
+	}
+
 	// Raw slot access for the conservative GC root scan. Only the live part
 	// (0..size()) is meaningful.
 	Slot *data()

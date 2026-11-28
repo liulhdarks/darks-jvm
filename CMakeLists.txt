@@ -55,6 +55,26 @@ if(ZLIB_FOUND)
 endif()
 
 # ---------------------------------------------------------------------------
+# LLVM (optional): tier-2 JIT backend (ORC LLJIT).
+# ---------------------------------------------------------------------------
+option(DARKS_JVM_LLVM_JIT "Build the LLVM JIT tier" OFF)
+if(DARKS_JVM_LLVM_JIT)
+    find_program(DARKS_LLVM_CONFIG NAMES llvm-config-15 llvm-config-14 llvm-config)
+    if(DARKS_LLVM_CONFIG)
+        execute_process(COMMAND "${DARKS_LLVM_CONFIG}" --cmakedir
+                        OUTPUT_VARIABLE DARKS_LLVM_CMAKE_DIR
+                        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    find_package(LLVM CONFIG QUIET HINTS "${DARKS_LLVM_CMAKE_DIR}")
+    if(NOT LLVM_FOUND)
+        message(FATAL_ERROR
+            "DARKS_JVM_LLVM_JIT=ON needs the LLVM development files "
+            "(for example llvm-15-dev); LLVMConfig.cmake was not found.")
+    endif()
+    message(STATUS "LLVM JIT tier: LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
+endif()
+
+# ---------------------------------------------------------------------------
 # Core VM library
 # ---------------------------------------------------------------------------
 set(DARKS_JVM_CORE_SOURCES
@@ -80,6 +100,7 @@ set(DARKS_JVM_CORE_SOURCES
     jvm/vm/executor/executor.cpp
     jvm/vm/executor/javaexception.cpp
     jvm/vm/executor/jit.cpp
+    jvm/vm/executor/llvmjit.cpp
     jvm/vm/executor/jclass.cpp
     jvm/vm/executor/jfield.cpp
     jvm/vm/executor/jmethod.cpp
@@ -160,6 +181,22 @@ endif()
 if(DARKS_JVM_ASAN)
     target_compile_options(darksvm PUBLIC -fsanitize=address -fno-omit-frame-pointer)
     target_link_libraries(darksvm PUBLIC -fsanitize=address)
+endif()
+
+if(DARKS_JVM_LLVM_JIT)
+    target_compile_definitions(darksvm PRIVATE DARKS_JVM_HAVE_LLVM=1)
+    target_include_directories(darksvm PRIVATE ${LLVM_INCLUDE_DIRS})
+    if(LLVM_DEFINITIONS)
+        target_compile_definitions(darksvm PRIVATE ${LLVM_DEFINITIONS})
+    endif()
+    # The LLVM headers require C++17; the rest of the VM stays on C++11.
+    set_source_files_properties(jvm/vm/executor/llvmjit.cpp PROPERTIES
+        COMPILE_FLAGS "-std=c++17")
+    if(TARGET LLVM)
+        target_link_libraries(darksvm PUBLIC LLVM)
+    else()
+        target_link_libraries(darksvm PUBLIC ${LLVM_LIBRARIES})
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
