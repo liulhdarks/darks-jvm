@@ -34,6 +34,11 @@ public:
 	// until analysed; inline_cp holds the getfield/putfield constant index.
 	std::atomic<int> inline_kind;
 	std::atomic<int> inline_cp;
+
+	// Native binding: set by RegisterNatives, or memoised on first dlsym
+	// resolution.  A NULL binding means "resolve on next call".
+	std::atomic<void *> registered_native;
+	std::atomic<void *> native_binding;
 public:
 	Method();
 

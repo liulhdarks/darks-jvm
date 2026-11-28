@@ -174,11 +174,6 @@ void SetStringField(lpObject obj, const char *key, const std::string &value)
 	{
 		return;
 	}
-	FIELD_MAP::iterator it = obj->varants.find(key);
-	if (it == obj->varants.end() || !it->second)
-	{
-		return;
-	}
 	LPOBJECT_REF text_ref = NULL;
 	GCRootScope text_root(VMContext::object_heap, &text_ref);
 	if (!VMContext::object_heap->NewStringObject(
@@ -187,9 +182,9 @@ void SetStringField(lpObject obj, const char *key, const std::string &value)
 	{
 		return;
 	}
-	LPOBJECT_REF old_ref = it->second->field_value.heapPtr;
-	it->second->field_value.heapPtr = text_ref;
-	GCBarrierWrite(old_ref, text_ref, GCBarrier::FIELD);
+	Slot text_slot;
+	text_slot.heapPtr = text_ref;
+	obj->SetFieldValueByName(key, text_slot, true);
 }
 
 // Bounded inlining: only tiny, side-effect-free methods are recognised.
@@ -2748,10 +2743,9 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 	{
 		return;
 	}
-	FIELD_MAP::iterator stack_it =
-		exception->varants.find("stackTrace:[Ljava/lang/StackTraceElement;");
-	if (stack_it == exception->varants.end() || !stack_it->second ||
-	    stack_it->second->field_value.heapPtr)
+	lpFieldValue stack_fv =
+		exception->GetFieldValueByName("stackTrace:[Ljava/lang/StackTraceElement;");
+	if (!stack_fv || stack_fv->field_value.heapPtr)
 	{
 		return;
 	}
@@ -2808,10 +2802,10 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 		               visible[i].method_name);
 		SetStringField(element, "fileName:Ljava/lang/String;",
 		               visible[i].file_name);
-		FIELD_MAP::iterator line_it = element->varants.find("lineNumber:I");
-		if (line_it != element->varants.end() && line_it->second)
+		lpFieldValue line_fv = element->GetFieldValueByName("lineNumber:I");
+		if (line_fv)
 		{
-			line_it->second->field_value.iValue = visible[i].line_number;
+			line_fv->field_value.iValue = visible[i].line_number;
 		}
 		lpObject array = NULL;
 		if (!VMContext::object_heap->GetObject(array_ref, array) || !array)
@@ -2827,14 +2821,10 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 	{
 		return;
 	}
-	FIELD_MAP::iterator target =
-		refreshed->varants.find("stackTrace:[Ljava/lang/StackTraceElement;");
-	if (target != refreshed->varants.end() && target->second)
-	{
-		LPOBJECT_REF old_ref = target->second->field_value.heapPtr;
-		target->second->field_value.heapPtr = array_ref;
-		GCBarrierWrite(old_ref, array_ref, GCBarrier::FIELD);
-	}
+	Slot trace_slot;
+	trace_slot.heapPtr = array_ref;
+	refreshed->SetFieldValueByName("stackTrace:[Ljava/lang/StackTraceElement;",
+	                               trace_slot, true);
 }
 
 EventNotify StackFrame::ExceptionEvent()
@@ -3129,22 +3119,19 @@ bool StackFrame::AppendStringRefUnits(LPOBJECT_REF ref, std::vector<uint16_t> &o
 	{
 		return false;
 	}
-	const std::string key("value:[B");
-	std::map<std::string, lpFieldValue>::iterator it = str->varants.find(key);
-	if (it == str->varants.end() || !it->second || !it->second->field_value.heapPtr)
+	lpFieldValue value_fv = str->GetFieldValueByName("value:[B");
+	if (!value_fv || !value_fv->field_value.heapPtr)
 	{
 		return true; // empty string
 	}
 	lpObject bytes = NULL;
-	if (!VMContext::object_heap->GetObject(it->second->field_value.heapPtr, bytes) ||
+	if (!VMContext::object_heap->GetObject(value_fv->field_value.heapPtr, bytes) ||
 	    !bytes || !bytes->array_var)
 	{
 		return false;
 	}
-	const std::string coder_key("coder:B");
-	std::map<std::string, lpFieldValue>::iterator coder_it = str->varants.find(coder_key);
-	bool utf16 = coder_it != str->varants.end() && coder_it->second &&
-	             (coder_it->second->field_value.bValue & 1) != 0;
+	lpFieldValue coder_fv = str->GetFieldValueByName("coder:B");
+	bool utf16 = coder_fv && (coder_fv->field_value.bValue & 1) != 0;
 	const uint8_t *data = static_cast<const uint8_t *>(bytes->array_var);
 	int length = bytes->array_length;
 	if (!utf16)
@@ -3742,7 +3729,8 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	// Annotation instances materialised from RuntimeVisibleAnnotations store
 	// their element values under "ann:<name>".  Element methods are abstract
 	// (no bytecode), so answer the call from the stored value.
-	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName)
+	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName &&
+	    !method->code_attr)
 	{
 		int ann_arg_slots = 0;
 		for (size_t ti = 0; ti < type_desc.size(); ti++)
@@ -3910,10 +3898,13 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			return false;
 		}
 		int lambda_id = 0;
-		FIELD_MAP::iterator lit = obj->varants.find("$lambda:id");
-		if (lit != obj->varants.end() && lit->second)
+		if (obj->HasLambdaId())
 		{
-			lambda_id = lit->second->field_value.iValue;
+			FIELD_MAP::iterator lit = obj->varants.find("$lambda:id");
+			if (lit != obj->varants.end() && lit->second)
+			{
+				lambda_id = lit->second->field_value.iValue;
+			}
 		}
 		if (lambda_id > 0)
 		{
@@ -4357,6 +4348,16 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<Type
 	{
 		native_func = reinterpret_cast<NATIVE_FUNC>(registered);
 	}
+	else
+	{
+		// dlsym resolution is memoised per method: the long-name build and the
+		// library scans would otherwise repeat on every native call.
+		registered = method->native_binding.load(std::memory_order_acquire);
+		if (registered)
+		{
+			native_func = reinterpret_cast<NATIVE_FUNC>(registered);
+		}
+	}
 	if (!native_func)
 	{
 		// Long JNI name: Java_<class>_<method>__<mangled argument types>.
@@ -4436,6 +4437,8 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<Type
 				return false;
 			}
 		}
+		method->native_binding.store(reinterpret_cast<void *>(native_func),
+		                             std::memory_order_release);
 	}
 
 	// libffi needs one storage cell per C argument. The JNIEnv pointer and the
@@ -4790,12 +4793,12 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 	case DT_DOUBLE: key = "value:D"; break;
 	default: return false;
 	}
-	FIELD_MAP::iterator it = obj->varants.find(std::string(key));
-	if (it == obj->varants.end() || !it->second)
+	lpFieldValue boxed = obj->GetFieldValueByName(key);
+	if (!boxed)
 	{
 		return false;
 	}
-	Slot stored = it->second->field_value;
+	Slot stored = boxed->field_value;
 	if (target == DT_LONG || target == DT_DOUBLE)
 	{
 		WByteValue bv;

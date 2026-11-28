@@ -242,7 +242,7 @@ bool DarksVM_StoreProxyHandler(lpObject object, LPOBJECT_REF handler)
 
 bool DarksVM_LoadProxyHandler(lpObject object, LPOBJECT_REF &handler)
 {
-	if (!object)
+	if (!object || !object->HasProxyHandler())
 	{
 		return false;
 	}

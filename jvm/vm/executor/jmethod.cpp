@@ -20,6 +20,8 @@ Method::Method()
 	jit_program.store(NULL);
 	inline_kind.store(0);
 	inline_cp.store(0);
+	registered_native.store(NULL);
+	native_binding.store(NULL);
 }
 
 Method::~Method()

@@ -126,18 +126,28 @@ lpFieldValue FindFieldValue(lpObject obj, const char *name)
 	{
 		return NULL;
 	}
-	std::string key(name);
-	FIELD_MAP::iterator it = obj->varants.find(key);
-	if (it != obj->varants.end())
+	lpFieldValue exact = obj->GetFieldValueByName(name);
+	if (exact)
 	{
-		return it->second;
+		return exact;
 	}
-	key += ":";
-	for (it = obj->varants.begin(); it != obj->varants.end(); ++it)
+	// The callers pass the bare field name ("referent", "queue", ...); match
+	// it against the field names of the layout instead of the name map.
+	for (lpClass c = obj->obj_class; c; c = c->super_class)
 	{
-		if (it->first.compare(0, key.size(), key) == 0)
+		for (int i = 0; i < c->fieldCount; i++)
 		{
-			return it->second;
+			lpField field = c->fields ? c->fields[i] : NULL;
+			if (!field || (field->accFlag & ACF_STATIC) != 0 || field->slot < 0 ||
+			    !field->fieldName || !field->fieldName->GetName())
+			{
+				continue;
+			}
+			if (strcmp(field->fieldName->GetName(), name) == 0 &&
+			    static_cast<size_t>(field->slot) < obj->instance_slots.size())
+			{
+				return obj->instance_slots[field->slot];
+			}
 		}
 	}
 	return NULL;
@@ -418,7 +428,7 @@ size_t ObjectHeap::ObjectBytes(lpObject obj) const
 	// Approximate footprint: the object header, the per-field value boxes and
 	// the array payload. Field map overhead is not counted exactly, which only
 	// makes the threshold slightly pessimistic.
-	size_t bytes = sizeof(JObject) + obj->varants.size() * FieldEntryBytes();
+	size_t bytes = sizeof(JObject) + obj->owned_values.size() * FieldEntryBytes();
 	if (obj->array_var && obj->array_length > 0)
 	{
 		bytes += static_cast<size_t>(obj->array_length) * ElementBytes(obj->array_data_type);
@@ -1860,18 +1870,19 @@ void ObjectHeap::ScanMarkedObject(OBJECT_REF idx)
 	{
 		weak_reference_objects.push_back(idx);
 	}
-	// Instance fields. Primitive values are tolerated: MarkObjectRef only
-	// accepts pointers that match a live object's index address.  Slots are
-	// scanned first because a subclass field can hide a superclass field with
-	// the same name and descriptor; the name-keyed map below keeps only one of
-	// them, while every field has its own slot.
-	for (size_t k = 0; k < obj->instance_slots.size(); k++)
+	// Every FieldValue the object owns, real instance fields and synthetic
+	// entries alike; scanning owned_values once covers both storages.
+	// Primitive values are tolerated: MarkObjectRef only accepts pointers that
+	// match a live object's index address.
+	for (size_t k = 0; k < obj->owned_values.size(); k++)
 	{
-		lpFieldValue fv = obj->instance_slots[k];
+		lpFieldValue fv = obj->owned_values[k];
 		if (!fv)
 		{
 			continue;
 		}
+		// Reference.referent is a weak edge; it is handled after the strong
+		// trace once reachability is known.
 		if (reference && fv->field && fv->field->fieldName &&
 		    fv->field->fieldName->GetName() &&
 		    strcmp(fv->field->fieldName->GetName(), "referent") == 0)
@@ -1879,22 +1890,6 @@ void ObjectHeap::ScanMarkedObject(OBJECT_REF idx)
 			continue;
 		}
 		MarkObjectRef(fv->field_value.heapPtr);
-	}
-	FIELD_MAP::iterator field_it = obj->varants.begin();
-
-	for (; field_it != obj->varants.end(); ++field_it)
-	{
-		// Reference.referent is a weak edge; it is handled after the strong
-		// trace once reachability is known.
-		if (reference && field_it->first.compare(0, 9, "referent:") == 0)
-		{
-			continue;
-		}
-		lpFieldValue fv = field_it->second;
-		if (fv)
-		{
-			MarkObjectRef(fv->field_value.heapPtr);
-		}
 	}
 	// Reference arrays (object arrays and nested arrays).
 	if (obj->array_var &&

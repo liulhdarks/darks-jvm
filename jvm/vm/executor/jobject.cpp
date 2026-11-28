@@ -99,10 +99,6 @@ bool JObject::newInstance(lpClass obj_class)
 			{
 				instance_slots[field->slot] = fv;
 			}
-			// Keep the historical name-keyed entry for code that looks fields
-			// up by "<name>:<descriptor>" (the JNI/reflection paths use Field
-			// identity directly).
-			varants[string(field->GetSimpleName())] = fv;
 		}
 	}
 
@@ -118,6 +114,14 @@ void JObject::AdoptFieldValue(const string &key, lpFieldValue value)
 	const bool new_name = varants.find(key) == varants.end();
 	owned_values.push_back(value);
 	varants[key] = value;
+	if (key.size() == 10 && memcmp(key.data(), "$lambda:id", 10) == 0)
+	{
+		synth_flags |= SF_LAMBDA_ID;
+	}
+	else if (key.size() == 14 && memcmp(key.data(), "$proxy:handler", 14) == 0)
+	{
+		synth_flags |= SF_PROXY_HANDLER;
+	}
 	if (new_name && VMContext::object_heap)
 	{
 		// ObjectBytes counts one entry per name, so an object that gains a
@@ -249,14 +253,83 @@ lpFieldValue JObject::GetFieldValue(lpField field)
 	{
 		return instance_slots[field->slot];
 	}
-	if (!field->simple_name)
+	return NULL;
+}
+
+namespace {
+
+// Slot of the instance field "name:descriptor" visible on this class.  The
+// class chain is walked from the subclass down and the *last* match wins:
+// that is the entry the old name map kept when a subclass hid a superclass
+// field (the superclass value overwrote the subclass one).
+int FindInstanceSlot(lpClass clazz, const char *key, size_t slots)
+{
+	int found = -1;
+	for (lpClass c = clazz; c; c = c->super_class)
 	{
-		field->GetSimpleName();
+		for (int i = 0; i < c->fieldCount; i++)
+		{
+			lpField field = c->fields ? c->fields[i] : NULL;
+			if (!field || (field->accFlag & ACF_STATIC) != 0 || field->slot < 0)
+			{
+				continue;
+			}
+			if (static_cast<size_t>(field->slot) >= slots)
+			{
+				continue;
+			}
+			if (strcmp(field->GetSimpleName(), key) == 0)
+			{
+				found = field->slot;
+			}
+		}
 	}
-	FIELD_MAP::iterator it = varants.find(string(field->simple_name));
-	if (it == varants.end())
+	return found;
+}
+
+} // namespace
+
+lpFieldValue JObject::GetFieldValueByName(const char *key)
+{
+	if (!key)
 	{
 		return NULL;
 	}
-	return it->second;
+	int slot = FindInstanceSlot(obj_class, key, instance_slots.size());
+	if (slot >= 0)
+	{
+		return instance_slots[slot];
+	}
+	FIELD_MAP::iterator it = varants.find(key);
+	return it == varants.end() ? NULL : it->second;
+}
+
+bool JObject::SetFieldValueByName(const char *key, const Slot &slot,
+                                  bool is_reference)
+{
+	if (!key)
+	{
+		return false;
+	}
+	int at = FindInstanceSlot(obj_class, key, instance_slots.size());
+	if (at < 0)
+	{
+		return false;
+	}
+	lpFieldValue fv = instance_slots[at];
+	if (!fv)
+	{
+		return false;
+	}
+	if (is_reference)
+	{
+		LPOBJECT_REF old_ref = fv->field_value.heapPtr;
+		fv->field_value.heapPtr = slot.heapPtr;
+		GCBarrierWrite(old_ref, slot.heapPtr, GCBarrier::FIELD);
+	}
+	else
+	{
+		fv->field_value = slot;
+	}
+	return true;
 }
