@@ -1,7 +1,6 @@
 #pragma once
 
 #include "vm/types.h"
-#include <stack>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,7 +19,9 @@ class JVM_API ThreadStack
 {
 
 private:
-	stack<lpStackFrame> frames;
+	// Frame stack: a vector keeps its capacity, so a popped frame does not
+	// return its storage to malloc the way a deque returns its chunks.
+	vector<lpStackFrame> frames;
 
 public:
 	lpClassLoader class_loader;
@@ -46,6 +47,7 @@ public:
 public:
 	ThreadStack()
 	{
+		frames.reserve(64);
 		class_loader = VMContext::bootstrap_classloader;
 		jni_env = new JNIEnv();
 		jni_env->functions = DarksVM_GetJniInterface();

@@ -51,6 +51,7 @@ void DarksVM_InitJniEnv(JNIEnv *env)
 	}
 	env->thread_stack = NULL;
 	env->local_frames = new std::vector<JniLocalFrame *>();
+	env->free_frames = new std::vector<JniLocalFrame *>();
 	// The list is read by the collector from any worker thread.  VMLock also
 	// tells the scheduler that this thread is stopped while it waits for the
 	// heap mutex, so a stop-the-world collection does not wait for it.
@@ -82,7 +83,21 @@ void DarksVM_DestroyJniEnv(JNIEnv *env)
 		delete env->local_frames;
 		env->local_frames = NULL;
 	}
+	if (env->free_frames)
+	{
+		for (size_t i = 0; i < env->free_frames->size(); i++)
+		{
+			delete (*env->free_frames)[i];
+		}
+		delete env->free_frames;
+		env->free_frames = NULL;
+	}
 }
+
+// Keeps a bounded number of popped frames per env: the global reference
+// tables of a native call are small and churn per call.
+const size_t kJniFreeFrameLimit = 16;
+const size_t kJniLocalRefReserve = 8;
 
 void JniPushLocalFrame(JNIEnv *env)
 {
@@ -90,7 +105,19 @@ void JniPushLocalFrame(JNIEnv *env)
 	{
 		return;
 	}
-	env->local_frames->push_back(new JniLocalFrame());
+	JniLocalFrame *frame = NULL;
+	if (env->free_frames && !env->free_frames->empty())
+	{
+		frame = env->free_frames->back();
+		env->free_frames->pop_back();
+		frame->refs.clear();
+	}
+	else
+	{
+		frame = new JniLocalFrame();
+		frame->refs.reserve(kJniLocalRefReserve);
+	}
+	env->local_frames->push_back(frame);
 }
 
 void JniPopLocalFrame(JNIEnv *env, jobject result)
@@ -101,7 +128,15 @@ void JniPopLocalFrame(JNIEnv *env, jobject result)
 	}
 	JniLocalFrame *frame = env->local_frames->back();
 	env->local_frames->pop_back();
-	delete frame;
+	frame->refs.clear();
+	if (env->free_frames && env->free_frames->size() < kJniFreeFrameLimit)
+	{
+		env->free_frames->push_back(frame);
+	}
+	else
+	{
+		delete frame;
+	}
 	if (result)
 	{
 		JniAddLocalRef(env, result);

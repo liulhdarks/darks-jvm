@@ -76,6 +76,9 @@ bool JObject::newInstance(lpClass obj_class)
 	// inherited field.
 	int total = obj_class->EnsureInstanceLayout();
 	instance_slots.assign(total > 0 ? total : 0, (lpFieldValue)NULL);
+	// One value per instance field: size the owner list once instead of
+	// reallocating it for every field (objects are created in the millions).
+	owned_values.reserve(total > 0 ? static_cast<size_t>(total) : 0);
 	for (lpClass c = obj_class; c; c = c->super_class)
 	{
 		for (int i = 0; i < c->fieldCount; i++)

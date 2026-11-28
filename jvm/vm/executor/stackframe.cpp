@@ -3299,12 +3299,12 @@ bool StackFrame::ExecuteInvokeDynamic(U2 index)
 	{
 		return false;
 	}
+	// Utf8Constant bytes are NUL-terminated, so the descriptor can be parsed
+	// in place: no per-call copy (modified UTF-8 has no embedded NUL).
 	const char *desc_bytes = indy->nameType->descUtf8->bytes;
-	std::string desc(desc_bytes ? desc_bytes : "",
-	                 indy->nameType->descUtf8->length);
 	std::vector<TypeDesc> arg_types;
 	TypeDesc result_type;
-	if (!parse_method_desc_type(desc.c_str(), arg_types, result_type))
+	if (!parse_method_desc_type(desc_bytes ? desc_bytes : "", arg_types, result_type))
 	{
 		return false;
 	}
@@ -4326,6 +4326,10 @@ bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<Type
 
 	if (pending_sync_held)
 	{
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(pending_sync_obj, pending_sync_class));
 		pending_sync_held = false;
 		pending_sync_obj = NULL;

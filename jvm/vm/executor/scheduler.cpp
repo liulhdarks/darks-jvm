@@ -1237,6 +1237,10 @@ bool Scheduler::MonitorEnter(StackFrame *frame, LPOBJECT_REF obj)
 		}
 		mon->owner = co;
 		mon->count = 1;
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(obj, static_cast<lpClass>(NULL)));
 		return true;
 	}
@@ -1255,6 +1259,10 @@ bool Scheduler::MonitorEnter(StackFrame *frame, LPOBJECT_REF obj)
 		else
 		{
 			mon->count++;
+		}
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
 		}
 		frame->monitors_held.push_back(std::make_pair(obj, static_cast<lpClass>(NULL)));
 		return true;
@@ -1288,6 +1296,10 @@ bool Scheduler::MonitorEnterClass(StackFrame *frame, lpClass clazz)
 		}
 		mon->owner = co;
 		mon->count = 1;
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(static_cast<LPOBJECT_REF>(NULL), clazz));
 		return true;
 	}
@@ -1304,6 +1316,10 @@ bool Scheduler::MonitorEnterClass(StackFrame *frame, lpClass clazz)
 		else
 		{
 			mon->count++;
+		}
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
 		}
 		frame->monitors_held.push_back(std::make_pair(static_cast<LPOBJECT_REF>(NULL), clazz));
 		return true;

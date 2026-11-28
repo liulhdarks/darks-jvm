@@ -803,6 +803,9 @@ struct JNIEnv_ {
        reads "functions" at offset 0, so these fields do not affect ABI. */
     void *thread_stack;
     std::vector<struct JniLocalFrame*> *local_frames;
+    /* Popped local frames, kept for reuse so a native call does not allocate
+       a fresh frame object every time. */
+    std::vector<struct JniLocalFrame*> *free_frames;
 
     jint GetVersion() {
         return functions->GetVersion(this);
