@@ -20,6 +20,9 @@ Method::Method()
 	jit_program.store(NULL);
 	inline_kind.store(0);
 	inline_cp.store(0);
+	registered_native.store(NULL);
+	native_binding.store(NULL);
+	descriptor.store(NULL);
 }
 
 Method::~Method()
@@ -45,6 +48,8 @@ Method::~Method()
 		delete[] fullName;
 		fullName = NULL;
 	}
+	delete descriptor.load();
+	descriptor.store(NULL);
 	methodName = NULL;
 	methodDesc = NULL;
 }
@@ -98,4 +103,47 @@ LPSTR Method::GetJniName()
 		memcpy(jni_method_name, full.c_str(), full.size() + 1);
 	}
 	return jni_method_name;
+}
+
+const MethodDescriptor *Method::GetDescriptor()
+{
+	MethodDescriptor *cached = descriptor.load(std::memory_order_acquire);
+	if (cached)
+	{
+		return cached;
+	}
+	if (!methodDesc)
+	{
+		return NULL;
+	}
+	MethodDescriptor *fresh = new MethodDescriptor();
+	fresh->arg_slots = 0;
+	if (!parse_method_desc_type(methodDesc->GetName(), fresh->arg_types,
+	                            fresh->result_desc))
+	{
+		delete fresh;
+		return NULL;
+	}
+	for (size_t i = 0; i < fresh->arg_types.size(); i++)
+	{
+		const TypeDesc &arg = fresh->arg_types[i];
+		if (arg.check_array)
+		{
+			fresh->arg_slots += 1;
+		}
+		else
+		{
+			fresh->arg_slots += (arg.data_type == DT_LONG ||
+			                     arg.data_type == DT_DOUBLE) ? 2 : 1;
+		}
+	}
+	MethodDescriptor *expected = NULL;
+	if (!descriptor.compare_exchange_strong(expected, fresh,
+	                                        std::memory_order_release,
+	                                        std::memory_order_acquire))
+	{
+		delete fresh;
+		return expected;
+	}
+	return fresh;
 }

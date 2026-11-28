@@ -12,8 +12,10 @@ class JObject
 {
 
 public:
-	// Name-keyed view of all values (real instance fields and VM-synthetic
-	// entries such as "$lambda:id").  It does not own the values.
+	// VM-synthetic entries only ("$lambda:id", "$cap0", "ann:...").  Real
+	// instance fields live in instance_slots and are resolved by slot, so an
+	// object does not pay for a name entry per field.  It does not own the
+	// values.
 	FIELD_MAP varants;
 	// Slot-indexed instance field storage; a hidden superclass field keeps
 	// its own slot.  Not owning either; ownership is in owned_values.
@@ -21,6 +23,26 @@ public:
 	vector<lpFieldValue> owned_values;
 	lpClass obj_class;
 	OBJECT_REF index;
+
+	// Set when AdoptFieldValue publishes a VM-synthetic entry that the
+	// dispatch hot path probes.  Lets a virtual call skip the name map for
+	// ordinary receivers.
+	enum
+	{
+		SF_LAMBDA_ID = 1,
+		SF_PROXY_HANDLER = 2
+	};
+	unsigned char synth_flags;
+
+	bool HasLambdaId() const
+	{
+		return (synth_flags & SF_LAMBDA_ID) != 0;
+	}
+
+	bool HasProxyHandler() const
+	{
+		return (synth_flags & SF_PROXY_HANDLER) != 0;
+	}
 
 	JArray array_var;
 	int array_length;
@@ -37,6 +59,7 @@ public:
 		array_var = NULL;
 		array_data_type = DT_VOID;
 		index = 0;
+		synth_flags = 0;
 	}
 
 	JObject(lpClass obj_class)
@@ -46,6 +69,7 @@ public:
 		array_var = NULL;
 		array_data_type = DT_VOID;
 		index = 0;
+		synth_flags = 0;
 	}
 
 	~JObject();
@@ -56,11 +80,18 @@ public:
 	// publishes it in the name map.
 	void AdoptFieldValue(const string &key, lpFieldValue value);
 
+	// Resolves "name:descriptor" through the class layout first and falls
+	// back to the synthetic entries.
+	lpFieldValue GetFieldValueByName(const char *key);
+
 	lpFieldValue GetFieldValueByName(const string &key)
 	{
-		FIELD_MAP::iterator it = varants.find(key);
-		return it == varants.end() ? NULL : it->second;
+		return GetFieldValueByName(key.c_str());
 	}
+
+	// Writes an instance field found by "name:descriptor".  Reference writes
+	// go through the GC barrier.
+	bool SetFieldValueByName(const char *key, const Slot &slot, bool is_reference);
 
 	bool newInstance()
 	{

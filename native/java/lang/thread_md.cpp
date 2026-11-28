@@ -38,32 +38,38 @@ void SetRawField(LPOBJECT_REF ref, const char *name, const Variant &value)
 	{
 		return;
 	}
-	// Layout keys are "<name>:<descriptor>"; accept the bare name.
-	std::string key(name);
-	FIELD_MAP::iterator it = obj->varants.find(key);
-	if (it == obj->varants.end())
+	// Instance fields live in the slot layout, so resolve the bare name there.
+	for (lpClass c = obj->obj_class; c; c = c->super_class)
 	{
-		key += ':';
-		size_t key_len = key.size();
-		for (it = obj->varants.begin(); it != obj->varants.end(); ++it)
+		for (int i = 0; i < c->fieldCount; i++)
 		{
-			if (it->first.size() >= key_len && it->first.compare(0, key_len, key) == 0)
+			lpField field = c->fields ? c->fields[i] : NULL;
+			if (!field || (field->accFlag & ACF_STATIC) != 0 || field->slot < 0 ||
+			    !field->fieldName || !field->fieldName->GetName())
 			{
-				break;
+				continue;
 			}
-		}
-	}
-	if (it != obj->varants.end() && it->second)
-	{
-		if (FieldHoldsReference(it->second->field))
-		{
-			LPOBJECT_REF old_ref = it->second->field_value.heapPtr;
-			it->second->field_value = value;
-			GCBarrierWrite(old_ref, value.heapPtr, GCBarrier::FIELD);
-		}
-		else
-		{
-			it->second->field_value = value;
+			if (strcmp(field->fieldName->GetName(), name) != 0 ||
+			    static_cast<size_t>(field->slot) >= obj->instance_slots.size())
+			{
+				continue;
+			}
+			lpFieldValue fv = obj->instance_slots[field->slot];
+			if (!fv)
+			{
+				continue;
+			}
+			if (FieldHoldsReference(fv->field))
+			{
+				LPOBJECT_REF old_ref = fv->field_value.heapPtr;
+				fv->field_value = value;
+				GCBarrierWrite(old_ref, value.heapPtr, GCBarrier::FIELD);
+			}
+			else
+			{
+				fv->field_value = value;
+			}
+			return;
 		}
 	}
 }

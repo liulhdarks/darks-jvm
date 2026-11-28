@@ -174,11 +174,6 @@ void SetStringField(lpObject obj, const char *key, const std::string &value)
 	{
 		return;
 	}
-	FIELD_MAP::iterator it = obj->varants.find(key);
-	if (it == obj->varants.end() || !it->second)
-	{
-		return;
-	}
 	LPOBJECT_REF text_ref = NULL;
 	GCRootScope text_root(VMContext::object_heap, &text_ref);
 	if (!VMContext::object_heap->NewStringObject(
@@ -187,9 +182,9 @@ void SetStringField(lpObject obj, const char *key, const std::string &value)
 	{
 		return;
 	}
-	LPOBJECT_REF old_ref = it->second->field_value.heapPtr;
-	it->second->field_value.heapPtr = text_ref;
-	GCBarrierWrite(old_ref, text_ref, GCBarrier::FIELD);
+	Slot text_slot;
+	text_slot.heapPtr = text_ref;
+	obj->SetFieldValueByName(key, text_slot, true);
 }
 
 // Bounded inlining: only tiny, side-effect-free methods are recognised.
@@ -455,6 +450,7 @@ StackFrame::StackFrame()
 	pending_sync_held = false;
 	jit_checked = false;
 	jit_program = NULL;
+	single_step = false;
 }
 
 StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod method, lpClassLoader class_loader)
@@ -475,6 +471,7 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 	static_method = method->isStatic();
 	jit_checked = false;
 	jit_program = NULL;
+	single_step = false;
 }
 
 StackFrame::~StackFrame()
@@ -521,6 +518,7 @@ void StackFrame::init(lpVariant vars, int count)
 		throw new VMExecutorException("Frame storage is unavailable.");
 	}
 	op_stack = new (op_mem) OperStack(max_stack);
+	op_stack->debug_method = method->fullName ? method->fullName : "?";
 	local_var_table = new (lv_mem) LocalVarTable(max_local);
 	for (int i = 0; i < count; i++)
 	{
@@ -571,8 +569,12 @@ EventNotify StackFrame::Execute()
 	}
 	if (jit_program)
 	{
+		// The JIT walks its own instruction map, so a bytecode it delegates
+		// back to the interpreter must return after one instruction.
+		single_step = true;
 		return ExecuteJit(jit_program);
 	}
+	single_step = false;
 	return Interpret();
 }
 
@@ -632,7 +634,8 @@ EventNotify StackFrame::BeginInstruction()
 	last_pc = pc;
 	if (op_stack)
 	{
-		op_stack->debug_method = method && method->fullName ? method->fullName : "?";
+		// The method is fixed for the frame (set once in init); only the
+		// program counter changes between instructions.
 		op_stack->debug_pc = pc;
 	}
 	return EN_NOOP;
@@ -1477,16 +1480,22 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 
 EventNotify StackFrame::ExecuteCode()
 {
-	EventNotify pre = BeginInstruction();
-	if (pre != EN_NOOP)
-	{
-		return pre;
-	}
 	Slot s1, s2, s3;
 	int index = 0;
 	U2 u2 = 0;
 	LONG64 lValue,lValue2;
 	double dValue,dValue2;
+
+	// Dispatch inside this function: the per-bytecode call/return and
+	// prologue cost more than the instruction itself for the cheap opcodes.
+	// BeginInstruction still runs before every instruction, so safepoints,
+	// yields and injected exceptions behave exactly as before.
+next_instruction:
+	EventNotify pre = BeginInstruction();
+	if (pre != EN_NOOP)
+	{
+		return pre;
+	}
 	BYTE code = codes[pc++];
 	switch (code)
 	{
@@ -2729,7 +2738,11 @@ VMContext::pending_exception = CreateJavaException(
 		}
 		break;
 	}
-	return EN_NOOP;
+	if (single_step)
+	{
+		return EN_NOOP;
+	}
+	goto next_instruction;
 }
 
 bool StackFrame::HasPendingException() const
@@ -2748,10 +2761,9 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 	{
 		return;
 	}
-	FIELD_MAP::iterator stack_it =
-		exception->varants.find("stackTrace:[Ljava/lang/StackTraceElement;");
-	if (stack_it == exception->varants.end() || !stack_it->second ||
-	    stack_it->second->field_value.heapPtr)
+	lpFieldValue stack_fv =
+		exception->GetFieldValueByName("stackTrace:[Ljava/lang/StackTraceElement;");
+	if (!stack_fv || stack_fv->field_value.heapPtr)
 	{
 		return;
 	}
@@ -2808,10 +2820,10 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 		               visible[i].method_name);
 		SetStringField(element, "fileName:Ljava/lang/String;",
 		               visible[i].file_name);
-		FIELD_MAP::iterator line_it = element->varants.find("lineNumber:I");
-		if (line_it != element->varants.end() && line_it->second)
+		lpFieldValue line_fv = element->GetFieldValueByName("lineNumber:I");
+		if (line_fv)
 		{
-			line_it->second->field_value.iValue = visible[i].line_number;
+			line_fv->field_value.iValue = visible[i].line_number;
 		}
 		lpObject array = NULL;
 		if (!VMContext::object_heap->GetObject(array_ref, array) || !array)
@@ -2827,14 +2839,10 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 	{
 		return;
 	}
-	FIELD_MAP::iterator target =
-		refreshed->varants.find("stackTrace:[Ljava/lang/StackTraceElement;");
-	if (target != refreshed->varants.end() && target->second)
-	{
-		LPOBJECT_REF old_ref = target->second->field_value.heapPtr;
-		target->second->field_value.heapPtr = array_ref;
-		GCBarrierWrite(old_ref, array_ref, GCBarrier::FIELD);
-	}
+	Slot trace_slot;
+	trace_slot.heapPtr = array_ref;
+	refreshed->SetFieldValueByName("stackTrace:[Ljava/lang/StackTraceElement;",
+	                               trace_slot, true);
 }
 
 EventNotify StackFrame::ExceptionEvent()
@@ -3129,22 +3137,19 @@ bool StackFrame::AppendStringRefUnits(LPOBJECT_REF ref, std::vector<uint16_t> &o
 	{
 		return false;
 	}
-	const std::string key("value:[B");
-	std::map<std::string, lpFieldValue>::iterator it = str->varants.find(key);
-	if (it == str->varants.end() || !it->second || !it->second->field_value.heapPtr)
+	lpFieldValue value_fv = str->GetFieldValueByName("value:[B");
+	if (!value_fv || !value_fv->field_value.heapPtr)
 	{
 		return true; // empty string
 	}
 	lpObject bytes = NULL;
-	if (!VMContext::object_heap->GetObject(it->second->field_value.heapPtr, bytes) ||
+	if (!VMContext::object_heap->GetObject(value_fv->field_value.heapPtr, bytes) ||
 	    !bytes || !bytes->array_var)
 	{
 		return false;
 	}
-	const std::string coder_key("coder:B");
-	std::map<std::string, lpFieldValue>::iterator coder_it = str->varants.find(coder_key);
-	bool utf16 = coder_it != str->varants.end() && coder_it->second &&
-	             (coder_it->second->field_value.bValue & 1) != 0;
+	lpFieldValue coder_fv = str->GetFieldValueByName("coder:B");
+	bool utf16 = coder_fv && (coder_fv->field_value.bValue & 1) != 0;
 	const uint8_t *data = static_cast<const uint8_t *>(bytes->array_var);
 	int length = bytes->array_length;
 	if (!utf16)
@@ -3299,12 +3304,12 @@ bool StackFrame::ExecuteInvokeDynamic(U2 index)
 	{
 		return false;
 	}
+	// Utf8Constant bytes are NUL-terminated, so the descriptor can be parsed
+	// in place: no per-call copy (modified UTF-8 has no embedded NUL).
 	const char *desc_bytes = indy->nameType->descUtf8->bytes;
-	std::string desc(desc_bytes ? desc_bytes : "",
-	                 indy->nameType->descUtf8->length);
 	std::vector<TypeDesc> arg_types;
 	TypeDesc result_type;
-	if (!parse_method_desc_type(desc.c_str(), arg_types, result_type))
+	if (!parse_method_desc_type(desc_bytes ? desc_bytes : "", arg_types, result_type))
 	{
 		return false;
 	}
@@ -3733,22 +3738,20 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		method_ref->resolved_method.store(method, std::memory_order_release);
 	}
 
-	vector<TypeDesc> type_desc;
-	TypeDesc result_desc;
-	if (!parse_method_desc_type(method->methodDesc->GetName(), type_desc, result_desc))
+	const MethodDescriptor *desc = method->GetDescriptor();
+	if (!desc)
 	{
 		return false;
 	}
+	const vector<TypeDesc> &type_desc = desc->arg_types;
+	const TypeDesc &result_desc = desc->result_desc;
 	// Annotation instances materialised from RuntimeVisibleAnnotations store
 	// their element values under "ann:<name>".  Element methods are abstract
 	// (no bytecode), so answer the call from the stored value.
-	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName)
+	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName &&
+	    !method->code_attr)
 	{
-		int ann_arg_slots = 0;
-		for (size_t ti = 0; ti < type_desc.size(); ti++)
-		{
-			ann_arg_slots += SlotWidth(type_desc[ti]);
-		}
+		const int ann_arg_slots = desc->arg_slots;
 		Slot ann_recv;
 		op_stack->top(ann_arg_slots, ann_recv);
 		lpObject ann_obj = NULL;
@@ -3895,12 +3898,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		Slot slot_this;
 		// long/double arguments occupy two stack slots; the receiver sits
 		// below all of them.
-		int arg_slots = 0;
-		for (size_t ti = 0; ti < type_desc.size(); ti++)
-		{
-			arg_slots += SlotWidth(type_desc[ti]);
-		}
-		op_stack->top(arg_slots, slot_this);
+		op_stack->top(desc->arg_slots, slot_this);
 		LPOBJECT_REF obj_ref = slot_this.heapPtr;
 		lpObject obj = NULL;
 		if (!obj_ref || !VMContext::object_heap->GetObject(obj_ref, obj))
@@ -3910,10 +3908,13 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			return false;
 		}
 		int lambda_id = 0;
-		FIELD_MAP::iterator lit = obj->varants.find("$lambda:id");
-		if (lit != obj->varants.end() && lit->second)
+		if (obj->HasLambdaId())
 		{
-			lambda_id = lit->second->field_value.iValue;
+			FIELD_MAP::iterator lit = obj->varants.find("$lambda:id");
+			if (lit != obj->varants.end() && lit->second)
+			{
+				lambda_id = lit->second->field_value.iValue;
+			}
 		}
 		if (lambda_id > 0)
 		{
@@ -4089,7 +4090,8 @@ if (method_ref->cached_receiver_class.load(std::memory_order_acquire) == receive
 // recognised once per Method by AnalyzeInline and cached in the method's
 // atomics, so the hot path is a single acquire load.
 bool StackFrame::TryInline(lpClass declaring, lpMethod method,
-                           vector<TypeDesc> &type_desc, TypeDesc &result_desc)
+                           const vector<TypeDesc> &type_desc,
+                           const TypeDesc &result_desc)
 {
 	(void)declaring;
 	if (!method || method->isStatic() || method->isSpecial())
@@ -4313,7 +4315,8 @@ bool StackFrame::TryInline(lpClass declaring, lpMethod method,
 	return false;
 }
 
-bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc)
+bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method,
+                                     const vector<TypeDesc> &type_desc)
 {
 	lpStackFrame frame = NULL;
 	thread_stack->AddFrame(clazz, method, frame);
@@ -4326,6 +4329,10 @@ bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<Type
 
 	if (pending_sync_held)
 	{
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(pending_sync_obj, pending_sync_class));
 		pending_sync_held = false;
 		pending_sync_obj = NULL;
@@ -4335,7 +4342,9 @@ bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<Type
 	return StackToLocal(frame, type_desc, !method->isStatic());
 }
 
-bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc, TypeDesc &result_desc)
+bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
+                                     const vector<TypeDesc> &type_desc,
+                                     const TypeDesc &result_desc)
 {
 	int count = static_cast<int>(type_desc.size());
 	const char *jni_name = method->GetJniName();
@@ -4352,6 +4361,16 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<Type
 	if (registered)
 	{
 		native_func = reinterpret_cast<NATIVE_FUNC>(registered);
+	}
+	else
+	{
+		// dlsym resolution is memoised per method: the long-name build and the
+		// library scans would otherwise repeat on every native call.
+		registered = method->native_binding.load(std::memory_order_acquire);
+		if (registered)
+		{
+			native_func = reinterpret_cast<NATIVE_FUNC>(registered);
+		}
 	}
 	if (!native_func)
 	{
@@ -4432,6 +4451,8 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<Type
 				return false;
 			}
 		}
+		method->native_binding.store(reinterpret_cast<void *>(native_func),
+		                             std::memory_order_release);
 	}
 
 	// libffi needs one storage cell per C argument. The JNIEnv pointer and the
@@ -4786,12 +4807,12 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 	case DT_DOUBLE: key = "value:D"; break;
 	default: return false;
 	}
-	FIELD_MAP::iterator it = obj->varants.find(std::string(key));
-	if (it == obj->varants.end() || !it->second)
+	lpFieldValue boxed = obj->GetFieldValueByName(key);
+	if (!boxed)
 	{
 		return false;
 	}
-	Slot stored = it->second->field_value;
+	Slot stored = boxed->field_value;
 	if (target == DT_LONG || target == DT_DOUBLE)
 	{
 		WByteValue bv;
@@ -4808,7 +4829,7 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 } // namespace
 
 bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
-                              vector<TypeDesc> &call_args)
+                              const vector<TypeDesc> &call_args)
 {
 	std::map<int, LambdaInfo>::iterator it = g_lambdas.find(lambda_id);
 	if (it == g_lambdas.end())
@@ -4821,18 +4842,20 @@ bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
 		return false;
 	}
 
-	std::vector<TypeDesc> targs;
-	TypeDesc tret;
-	if (!parse_method_desc_type(info.target_method->methodDesc->GetName(), targs, tret))
+	const MethodDescriptor *target_desc = info.target_method->GetDescriptor();
+	if (!target_desc)
 	{
 		return false;
 	}
-	std::vector<TypeDesc> sam_args;
-	TypeDesc sam_ret;
-	if (!parse_method_desc_type(call_method->methodDesc->GetName(), sam_args, sam_ret))
+	const std::vector<TypeDesc> &targs = target_desc->arg_types;
+	const TypeDesc &tret = target_desc->result_desc;
+	const MethodDescriptor *call_desc = call_method->GetDescriptor();
+	if (!call_desc)
 	{
 		return false;
 	}
+	const std::vector<TypeDesc> &sam_args = call_desc->arg_types;
+	const TypeDesc &sam_ret = call_desc->result_desc;
 
 	int call_slots = 0;
 	for (size_t i = 0; i < call_args.size(); i++)
@@ -5251,7 +5274,8 @@ bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
 }
 
 bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
-                             vector<TypeDesc> &call_args, TypeDesc &result_desc)
+                             const vector<TypeDesc> &call_args,
+                             const TypeDesc &result_desc)
 {
 	LPOBJECT_REF handler_ref = NULL;
 	if (!object || !call_method || !call_method->methodDesc ||
@@ -5440,7 +5464,8 @@ bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
 	return true;
 }
 
-bool StackFrame::StackToLocal(lpStackFrame frame, vector<TypeDesc> &type_desc, bool this_var)
+bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
+                              bool this_var)
 {
 	Slot s1, s2;
 	int count = type_desc.size();

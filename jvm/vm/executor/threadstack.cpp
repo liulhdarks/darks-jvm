@@ -44,10 +44,10 @@ ThreadStack::~ThreadStack()
 	lpStackFrame top_frame = NULL;
 	while (!frames.empty())
 	{
-		top_frame = frames.top();
+		top_frame = frames.back();
 		FreeStackFrame(top_frame);
 		top_frame = NULL;
-		frames.pop();
+		frames.pop_back();
 	}
 
 	if (jni_env)
@@ -64,12 +64,9 @@ void ThreadStack::MarkRoots(ObjectHeap *heap)
 	{
 		return;
 	}
-	// std::stack has no iterators; copy the (small) pointer container.
-	std::stack<lpStackFrame> copy = frames;
-	while (!copy.empty())
+	for (size_t i = frames.size(); i > 0; i--)
 	{
-		lpStackFrame frame = copy.top();
-		copy.pop();
+		lpStackFrame frame = frames[i - 1];
 		if (frame)
 		{
 			frame->MarkRoots(heap);
@@ -79,11 +76,9 @@ void ThreadStack::MarkRoots(ObjectHeap *heap)
 
 bool ThreadStack::HoldsMonitor() const
 {
-	std::stack<lpStackFrame> copy = frames;
-	while (!copy.empty())
+	for (size_t i = frames.size(); i > 0; i--)
 	{
-		lpStackFrame frame = copy.top();
-		copy.pop();
+		lpStackFrame frame = frames[i - 1];
 		if (frame && !frame->monitors_held.empty())
 		{
 			return true;
@@ -94,11 +89,9 @@ bool ThreadStack::HoldsMonitor() const
 
 void ThreadStack::ReleaseMonitors()
 {
-	std::stack<lpStackFrame> copy = frames;
-	while (!copy.empty())
+	for (size_t i = frames.size(); i > 0; i--)
 	{
-		lpStackFrame frame = copy.top();
-		copy.pop();
+		lpStackFrame frame = frames[i - 1];
 		if (frame)
 		{
 			Scheduler::Instance().ReleaseFrameMonitors(frame);
@@ -112,7 +105,7 @@ lpClassLoader ThreadStack::TopFrameClassLoader() const
 	{
 		return class_loader;
 	}
-	lpStackFrame frame = frames.top();
+	lpStackFrame frame = frames.back();
 	if (frame && frame->GetClassLoader())
 	{
 		return frame->GetClassLoader();
@@ -127,7 +120,7 @@ bool ThreadStack::DescribeTopFrame(std::string &out) const
 	{
 		return false;
 	}
-	lpStackFrame frame = frames.top();
+	lpStackFrame frame = frames.back();
 	if (!frame)
 	{
 		return false;
@@ -161,11 +154,9 @@ bool ThreadStack::DescribeTopFrame(std::string &out) const
 
 lpClass ThreadStack::ReflectionCallerClass() const
 {
-	std::stack<lpStackFrame> copy = frames;
-	while (!copy.empty())
+	for (size_t i = frames.size(); i > 0; i--)
 	{
-		lpStackFrame frame = copy.top();
-		copy.pop();
+		lpStackFrame frame = frames[i - 1];
 		if (!frame)
 		{
 			continue;
@@ -193,16 +184,9 @@ lpClass ThreadStack::ReflectionCallerClass() const
 void ThreadStack::DescribeJavaFrames(std::vector<FrameInfo> &out) const
 {
 	out.clear();
-	std::stack<lpStackFrame> copy = frames;
-	std::vector<lpStackFrame> ordered;
-	while (!copy.empty())
+	for (size_t i = frames.size(); i > 0; i--)
 	{
-		ordered.push_back(copy.top());
-		copy.pop();
-	}
-	for (size_t i = 0; i < ordered.size(); i++)
-	{
-		lpStackFrame frame = ordered[i];
+		lpStackFrame frame = frames[i - 1];
 		if (!frame)
 		{
 			continue;
@@ -253,18 +237,11 @@ void ThreadStack::CollectHeldMonitors(
 	std::vector<std::pair<LPOBJECT_REF, lpClass> > &out) const
 {
 	out.clear();
-	// std::stack iterates innermost first; walk a copy into a vector so the
-	// report lists monitors in acquisition order.
-	std::vector<lpStackFrame> ordered;
-	std::stack<lpStackFrame> copy = frames;
-	while (!copy.empty())
+	// frames is outermost first; that is the acquisition order the report
+	// wants, so walk it directly.
+	for (size_t i = 0; i < frames.size(); i++)
 	{
-		ordered.push_back(copy.top());
-		copy.pop();
-	}
-	for (size_t i = ordered.size(); i > 0; i--)
-	{
-		lpStackFrame frame = ordered[i - 1];
+		lpStackFrame frame = frames[i];
 		if (!frame)
 		{
 			continue;
@@ -285,7 +262,7 @@ void ThreadStack::AddFrame(lpClass clazz, lpMethod method, lpStackFrame &frame)
 	lpClassLoader loader = (clazz && clazz->classloader)
 		? clazz->classloader : class_loader;
 	frame = AllocStackFrame(this, clazz, method, loader);
-	frames.push(frame);
+	frames.push_back(frame);
 	frame->jni_env = jni_env;
 }
 
@@ -312,7 +289,7 @@ EventNotify ThreadStack::execute(lpClass clazz, lpMethod method, lpVariant vars,
 	}
 	catch (...)
 	{
-		frames.pop();
+		frames.pop_back();
 		FreeStackFrame(frame);
 		throw;
 	}
@@ -335,7 +312,7 @@ EventNotify ThreadStack::executeNested(lpClass clazz, lpMethod method, lpVariant
 	}
 	catch (...)
 	{
-		frames.pop();
+		frames.pop_back();
 		FreeStackFrame(frame);
 		throw;
 	}
@@ -410,7 +387,7 @@ EventNotify ThreadStack::start()
 		{
 			return EN_RETURN;
 		}
-		lpStackFrame top_frame = frames.top();
+		lpStackFrame top_frame = frames.back();
 		if (!top_frame)
 		{
 			return EN_RETURN;
@@ -421,7 +398,7 @@ EventNotify ThreadStack::start()
 		{
 			Scheduler::Instance().ReleaseFrameMonitors(top_frame);
 			FreeStackFrame(top_frame);
-			frames.pop();
+			frames.pop_back();
 		}
 		else if (ev == EN_KEEP)
 		{
@@ -437,14 +414,14 @@ EventNotify ThreadStack::start()
 		{
 			Scheduler::Instance().ReleaseFrameMonitors(top_frame);
 			FreeStackFrame(top_frame);
-			frames.pop();
+			frames.pop_back();
 			return EN_RETURN;
 		}
 		else if (ev == EN_EXCEPTION)
 		{
 			Scheduler::Instance().ReleaseFrameMonitors(top_frame);
 			FreeStackFrame(top_frame);
-			frames.pop();
+			frames.pop_back();
 			// Unwind the Java stack looking for an exception-table handler.
 			// Frames at or below unwind_stop_depth belong to an outer
 			// invocation (for example the native method that called us) and
@@ -452,7 +429,7 @@ EventNotify ThreadStack::start()
 			bool handled = false;
 			while (frames.size() > unwind_stop_depth)
 			{
-				lpStackFrame caller = frames.top();
+				lpStackFrame caller = frames.back();
 				if (caller && caller->HandleException())
 				{
 					handled = true;
@@ -460,7 +437,7 @@ EventNotify ThreadStack::start()
 				}
 				Scheduler::Instance().ReleaseFrameMonitors(caller);
 				FreeStackFrame(caller);
-				frames.pop();
+				frames.pop_back();
 			}
 			if (!handled)
 			{

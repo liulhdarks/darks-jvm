@@ -22,6 +22,17 @@
 
 namespace {
 
+uint64_t ClassNameHash(const char *s)
+{
+	uint64_t h = 1469598103934665603ULL;
+	for (; *s; ++s)
+	{
+		h ^= static_cast<unsigned char>(*s);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
 // Cache of opened archives. Class path entries are few and archives stay open
 // for the process lifetime.  The map itself is heap allocated so that the
 // cached ZipFile objects remain reachable at exit; otherwise the static
@@ -356,21 +367,75 @@ ClassLoader::~ClassLoader()
 		}
 	}
 	classMap.clear();
+	classIndex.clear();
 	if (VMContext::object_heap)
 	{
 		VMContext::object_heap->InvalidateClassPoolStringRoots();
 	}
 }
 
+void ClassLoader::IndexClass(lpClass clazz)
+{
+	if (!clazz || !clazz->thisClass)
+	{
+		return;
+	}
+	const char *name = clazz->thisClass->GetName();
+	if (!name)
+	{
+		return;
+	}
+	UnindexClass(name);
+	classIndex.insert(std::make_pair(ClassNameHash(name), clazz));
+}
+
+void ClassLoader::UnindexClass(const char *classname)
+{
+	if (!classname)
+	{
+		return;
+	}
+	std::pair<std::unordered_multimap<uint64_t, lpClass>::iterator,
+	          std::unordered_multimap<uint64_t, lpClass>::iterator> range =
+		classIndex.equal_range(ClassNameHash(classname));
+	for (std::unordered_multimap<uint64_t, lpClass>::iterator it = range.first;
+	     it != range.second;)
+	{
+		lpClass candidate = it->second;
+		const char *name = (candidate && candidate->thisClass)
+			? candidate->thisClass->GetName() : NULL;
+		if (name && strcmp(name, classname) == 0)
+		{
+			it = classIndex.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}
+}
+
 bool ClassLoader::GetClass(LPCSTR classname, lpClass &jclass)
 {
 	VMLock lk;
-	string s(classname);
-	map<string, lpClass>::iterator it = classMap.find(s);
-	if (it != classMap.end())
+	if (!classname)
 	{
-		jclass = it->second;
-		return true;
+		return false;
+	}
+	std::pair<std::unordered_multimap<uint64_t, lpClass>::const_iterator,
+	          std::unordered_multimap<uint64_t, lpClass>::const_iterator> range =
+		classIndex.equal_range(ClassNameHash(classname));
+	for (std::unordered_multimap<uint64_t, lpClass>::const_iterator it = range.first;
+	     it != range.second; ++it)
+	{
+		lpClass candidate = it->second;
+		const char *name = (candidate && candidate->thisClass)
+			? candidate->thisClass->GetName() : NULL;
+		if (name && strcmp(name, classname) == 0)
+		{
+			jclass = candidate;
+			return true;
+		}
 	}
 	return false;
 }
@@ -650,7 +715,9 @@ void ClassLoader::DiscardClass(lpClass clazz)
 		VMLock lk;
 		if (clazz->thisClass && clazz->thisClass->GetName())
 		{
-			classMap.erase(string(clazz->thisClass->GetName()));
+			const char *name = clazz->thisClass->GetName();
+			UnindexClass(name);
+			classMap.erase(string(name));
 		}
 	}
 	delete clazz;
@@ -725,6 +792,7 @@ void ClassLoader::StoreClass(lpClass &jclass)
 
 void ClassLoader::AddToClassMap(lpClass clazz)
 {
+	IndexClass(clazz);
 	std::pair<map<string, lpClass>::iterator, bool> inserted =
 		classMap.insert(std::make_pair(string(clazz->thisClass->GetName()), clazz));
 	if (!inserted.second)

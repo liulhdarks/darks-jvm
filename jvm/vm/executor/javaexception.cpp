@@ -284,14 +284,10 @@ LPOBJECT_REF CreateJavaException(const char *class_name, const char *message)
 				lpObject obj = NULL;
 				if (VMContext::object_heap->GetObject(ref, obj) && obj)
 				{
-					std::map<std::string, lpFieldValue>::iterator it =
-						obj->varants.find(std::string("detailMessage:Ljava/lang/String;"));
-					if (it != obj->varants.end() && it->second)
-					{
-						LPOBJECT_REF old_ref = it->second->field_value.heapPtr;
-						it->second->field_value.heapPtr = msg_ref;
-						GCBarrierWrite(old_ref, msg_ref, GCBarrier::FIELD);
-					}
+					Slot msg_slot;
+					msg_slot.heapPtr = msg_ref;
+					obj->SetFieldValueByName("detailMessage:Ljava/lang/String;",
+					                         msg_slot, true);
 				}
 			}
 		}
@@ -319,18 +315,14 @@ LPOBJECT_REF CreateJavaExceptionWithCause(const char *class_name,
 	{
 		return ref;
 	}
-	std::map<std::string, lpFieldValue>::iterator it =
-		obj->varants.find(std::string("cause:Ljava/lang/Throwable;"));
-	if (it != obj->varants.end() && it->second)
+	Slot cause_slot;
+	cause_slot.heapPtr = cause;
+	obj->SetFieldValueByName("cause:Ljava/lang/Throwable;", cause_slot, true);
+	lpFieldValue cause_init =
+		obj->GetFieldValueByName("causeInitialized:Z");
+	if (cause_init)
 	{
-		LPOBJECT_REF old_ref = it->second->field_value.heapPtr;
-		it->second->field_value.heapPtr = cause;
-		GCBarrierWrite(old_ref, cause, GCBarrier::FIELD);
-	}
-	it = obj->varants.find(std::string("causeInitialized:Z"));
-	if (it != obj->varants.end() && it->second)
-	{
-		it->second->field_value.blValue = 1;
+		cause_init->field_value.blValue = 1;
 	}
 	return ref;
 }
@@ -370,8 +362,7 @@ bool JavaStringToUtf8(LPOBJECT_REF ref, std::string &out)
 	{
 		return false;
 	}
-	lpFieldValue fv = str->varants.count(std::string("value:[B"))
-		? str->varants[std::string("value:[B")] : NULL;
+	lpFieldValue fv = str->GetFieldValueByName("value:[B");
 	if (!fv || !fv->field_value.heapPtr)
 	{
 		out.clear();
@@ -383,8 +374,7 @@ bool JavaStringToUtf8(LPOBJECT_REF ref, std::string &out)
 	{
 		return false;
 	}
-	lpFieldValue coder = str->varants.count(std::string("coder:B"))
-		? str->varants[std::string("coder:B")] : NULL;
+	lpFieldValue coder = str->GetFieldValueByName("coder:B");
 	bool utf16 = coder && (coder->field_value.bValue & 1) != 0;
 	const uint8_t *data = static_cast<const uint8_t *>(bytes->array_var);
 	int length = bytes->array_length;
@@ -431,11 +421,11 @@ void PrintUncaughtException(LPOBJECT_REF exception)
 	bool has_message = false;
 	if (obj)
 	{
-		std::map<std::string, lpFieldValue>::iterator it =
-			obj->varants.find(std::string("detailMessage:Ljava/lang/String;"));
-		if (it != obj->varants.end() && it->second && it->second->field_value.heapPtr)
+		lpFieldValue detail =
+			obj->GetFieldValueByName("detailMessage:Ljava/lang/String;");
+		if (detail && detail->field_value.heapPtr)
 		{
-			has_message = JavaStringToUtf8(it->second->field_value.heapPtr, message);
+			has_message = JavaStringToUtf8(detail->field_value.heapPtr, message);
 		}
 	}
 

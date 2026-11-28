@@ -173,19 +173,28 @@ lpFieldValue FindInstanceField(lpObject obj, const char *name)
 	{
 		return NULL;
 	}
-	std::string key(name);
-	FIELD_MAP::iterator it = obj->varants.find(key);
-	if (it != obj->varants.end())
+	lpFieldValue exact = obj->GetFieldValueByName(name);
+	if (exact)
 	{
-		return it->second;
+		return exact;
 	}
-	key += ':';
-	size_t key_len = key.size();
-	for (it = obj->varants.begin(); it != obj->varants.end(); ++it)
+	// Descriptors are not part of the name here: the diagnostics pass the
+	// bare field name, so match it against the layout.
+	for (lpClass c = obj->obj_class; c; c = c->super_class)
 	{
-		if (it->first.size() >= key_len && it->first.compare(0, key_len, key) == 0)
+		for (int i = 0; i < c->fieldCount; i++)
 		{
-			return it->second;
+			lpField field = c->fields ? c->fields[i] : NULL;
+			if (!field || (field->accFlag & ACF_STATIC) != 0 || field->slot < 0 ||
+			    !field->fieldName || !field->fieldName->GetName())
+			{
+				continue;
+			}
+			if (strcmp(field->fieldName->GetName(), name) == 0 &&
+			    static_cast<size_t>(field->slot) < obj->instance_slots.size())
+			{
+				return obj->instance_slots[field->slot];
+			}
 		}
 	}
 	return NULL;
@@ -1237,6 +1246,10 @@ bool Scheduler::MonitorEnter(StackFrame *frame, LPOBJECT_REF obj)
 		}
 		mon->owner = co;
 		mon->count = 1;
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(obj, static_cast<lpClass>(NULL)));
 		return true;
 	}
@@ -1255,6 +1268,10 @@ bool Scheduler::MonitorEnter(StackFrame *frame, LPOBJECT_REF obj)
 		else
 		{
 			mon->count++;
+		}
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
 		}
 		frame->monitors_held.push_back(std::make_pair(obj, static_cast<lpClass>(NULL)));
 		return true;
@@ -1288,6 +1305,10 @@ bool Scheduler::MonitorEnterClass(StackFrame *frame, lpClass clazz)
 		}
 		mon->owner = co;
 		mon->count = 1;
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
+		}
 		frame->monitors_held.push_back(std::make_pair(static_cast<LPOBJECT_REF>(NULL), clazz));
 		return true;
 	}
@@ -1304,6 +1325,10 @@ bool Scheduler::MonitorEnterClass(StackFrame *frame, lpClass clazz)
 		else
 		{
 			mon->count++;
+		}
+		if (frame->monitors_held.capacity() == 0)
+		{
+			frame->monitors_held.reserve(4);
 		}
 		frame->monitors_held.push_back(std::make_pair(static_cast<LPOBJECT_REF>(NULL), clazz));
 		return true;

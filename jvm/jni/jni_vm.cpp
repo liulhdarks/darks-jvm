@@ -6,18 +6,7 @@
 #include "platform/platform.h"
 
 #include <cstdio>
-#include <map>
 #include <vector>
-
-namespace {
-
-std::map<lpMethod, void *> &RegisteredNatives()
-{
-	static std::map<lpMethod, void *> natives;
-	return natives;
-}
-
-} // namespace
 
 void *DarksVM_GetRegisteredNative(lpMethod method)
 {
@@ -25,15 +14,14 @@ void *DarksVM_GetRegisteredNative(lpMethod method)
 	{
 		return NULL;
 	}
-	std::map<lpMethod, void *>::iterator it = RegisteredNatives().find(method);
-	return it == RegisteredNatives().end() ? NULL : it->second;
+	return method->registered_native.load(std::memory_order_acquire);
 }
 
 void DarksVM_RegisterNative(lpMethod method, void *fn)
 {
 	if (method)
 	{
-		RegisteredNatives()[method] = fn;
+		method->registered_native.store(fn, std::memory_order_release);
 	}
 }
 
@@ -48,7 +36,7 @@ bool DarksVM_UnregisterNatives(lpClass clazz)
 		lpMethod method = clazz->methods ? clazz->methods[i] : NULL;
 		if (method)
 		{
-			RegisteredNatives().erase(method);
+			method->registered_native.store(NULL, std::memory_order_release);
 		}
 	}
 	return true;
@@ -171,7 +159,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_RegisterNatives(JNIEnv *env, jclass clazz,
 				methods[i].signature ? methods[i].signature : "");
 			return JNI_ERR;
 		}
-		RegisteredNatives()[method] = methods[i].fnPtr;
+		DarksVM_RegisterNative(method, methods[i].fnPtr);
 	}
 	return JNI_OK;
 }

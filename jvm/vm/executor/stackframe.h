@@ -36,6 +36,10 @@ private:
 	bool static_method;
 	bool jit_checked;
 	const darksjit::Program *jit_program;
+	// Set for frames driven by the lightweight JIT: a delegated bytecode must
+	// return to ExecuteJit after one instruction so it can resume its own pc
+	// map.  The default interpreter keeps dispatching inside ExecuteCode.
+	bool single_step;
 	lpThreadStack thread_stack;
 	lpStackFrame prev_frame;
 public:
@@ -118,9 +122,10 @@ private:
 	bool ExecuteInvokeDynamic(U2 index);
 	bool CloneArrayReceiver();
 	bool InvokeLambda(int lambda_id, lpMethod call_method,
-	                  vector<TypeDesc> &call_args);
+	                  const vector<TypeDesc> &call_args);
 	bool InvokeProxy(lpObject object, lpMethod call_method,
-	                 vector<TypeDesc> &call_args, TypeDesc &result_desc);
+	                 const vector<TypeDesc> &call_args,
+	                 const TypeDesc &result_desc);
 
 	// Runs a Java method on a nested ThreadStack frame and returns its value.
 	// The caller's frame stays suspended (and therefore stays a GC root), so
@@ -134,8 +139,11 @@ private:
 	                      std::vector<uint16_t> &out);
 	bool AppendStringRefUnits(LPOBJECT_REF ref, std::vector<uint16_t> &out);
 
-	bool ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc);
-	bool ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc, TypeDesc &result_desc);
+	bool ExecuteNormalMethod(lpClass clazz, lpMethod method,
+	                         const vector<TypeDesc> &type_desc);
+	bool ExecuteNativeMethod(lpClass clazz, lpMethod method,
+	                         const vector<TypeDesc> &type_desc,
+	                         const TypeDesc &result_desc);
 
 	// Operand-stack based array access.  The value/index/arrayref are peeked
 	// (not popped) until validation succeeds, so a GC triggered while the
@@ -149,12 +157,14 @@ private:
 	bool GetField(U2 index);
 	bool PutField(U2 index);
 	bool TryInline(lpClass declaring, lpMethod method,
-	               vector<TypeDesc> &type_desc, TypeDesc &result_desc);
+	               const vector<TypeDesc> &type_desc,
+	               const TypeDesc &result_desc);
 	void TableSwitch();
 	void LookupSwitch();
 private:
 
 	double popDouble();
 	LONG64 popLong();
-	bool StackToLocal(lpStackFrame frame, vector<TypeDesc> &type_desc, bool this_var = true);
+	bool StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
+	                  bool this_var = true);
 };

@@ -4,6 +4,7 @@
 #include "vm/executor/jclass.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Locates class bytes on the configured class path. Directory entries are
@@ -70,6 +71,15 @@ private:
 	ClassLoader *parent;
 
 	map<string, lpClass> classMap;
+
+	// Allocation-free name index over classMap: lookup hashes the C string
+	// and compares full names only inside the matching bucket, so a miss
+	// costs no std::string temporary and no tree walk.
+	std::unordered_multimap<uint64_t, lpClass> classIndex;
+
+	void IndexClass(lpClass clazz);
+
+	void UnindexClass(const char *classname);
 
 private:
 	bool GetClass(LPCSTR classname, lpClass &jclass);

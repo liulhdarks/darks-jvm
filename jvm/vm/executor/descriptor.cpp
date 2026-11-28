@@ -1,12 +1,60 @@
 #include "stdafx.h"
 #include "descriptor.h"
 
+namespace {
+
+// Number of parameter types in a method descriptor.  Walks the bytes without
+// building anything: the caller only needs it to size the result vector once
+// instead of growing it per argument on every dispatch.
+int CountMethodArgs(LPCSTR desc)
+{
+	if (!desc)
+	{
+		return 0;
+	}
+	const char *p = strchr(desc, '(');
+	if (!p)
+	{
+		return 0;
+	}
+	int count = 0;
+	for (++p; *p && *p != ')'; count++)
+	{
+		while (*p == '[')
+		{
+			p++;
+		}
+		if (*p == 'L')
+		{
+			while (*p && *p != ';' && *p != ')')
+			{
+				p++;
+			}
+			if (*p == ';')
+			{
+				p++;
+			}
+		}
+		else if (*p)
+		{
+			p++;
+		}
+	}
+	return count;
+}
+
+} // namespace
+
 bool parse_method_desc_type(LPCSTR desc, vector<TypeDesc> &type_desc, 
 					TypeDesc &result_desc)
 {
 	if (!desc)
 	{
 		return false;
+	}
+	if (type_desc.capacity() == 0)
+	{
+		type_desc.reserve(CountMethodArgs(desc));
 	}
 	result_desc.reset();
 	int len = static_cast<int>(strlen(desc));
@@ -48,15 +96,17 @@ int parse_desc_type(LPCSTR desc, TypeDesc &type_desc, int len, int offset)
 		}
 		else if (type_desc.data_type == DT_REF)
 		{
-			int i = 0;
-			while (index < len)
+			// Size the name once from the bytes that remain instead of growing
+			// the string per character.
+			int start = index;
+			while (index < len && desc[index] != ';' && desc[index] != ')')
+			{
+				index++;
+			}
+			type_desc.class_name.assign(desc + start, static_cast<size_t>(index - start));
+			if (index < len)
 			{
 				ch = desc[index++];
-				if (ch == ';' || ch == ')')
-				{
-					break;
-				}
-				type_desc.class_name.push_back(ch);
 			}
 			break;
 		}
