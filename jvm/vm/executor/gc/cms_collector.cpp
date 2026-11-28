@@ -70,6 +70,7 @@ void CmsCollector::StopThreads()
 void CmsCollector::MarkerMain()
 {
 	heap->CmsSetMarkerThread();
+	VMLockMarkCollectorThread();
 	std::unique_lock<std::mutex> lk(state_mutex);
 	for (;;)
 	{
@@ -100,6 +101,7 @@ void CmsCollector::MarkerMain()
 // it needs only VMLock for one bounded chunk at a time.
 void CmsCollector::SweeperMain()
 {
+	VMLockMarkCollectorThread();
 	std::unique_lock<std::mutex> lk(state_mutex);
 	for (;;)
 	{
@@ -162,6 +164,7 @@ void CmsCollector::Collect(const char *reason)
 		return;
 	}
 
+	VMLockEnterGC();
 	heap->CmsInitMark(why);
 
 	{
@@ -198,4 +201,5 @@ void CmsCollector::Collect(const char *reason)
 		sweep_done.wait(lk, [this] { return sweep_finished || !started; });
 	}
 	heap->CmsCycleLeave();
+	VMLockLeaveGC();
 }
