@@ -36,6 +36,10 @@ private:
 	bool static_method;
 	bool jit_checked;
 	const darksjit::Program *jit_program;
+	// Set for frames driven by the lightweight JIT: a delegated bytecode must
+	// return to ExecuteJit after one instruction so it can resume its own pc
+	// map.  The default interpreter keeps dispatching inside ExecuteCode.
+	bool single_step;
 	lpThreadStack thread_stack;
 	lpStackFrame prev_frame;
 public:

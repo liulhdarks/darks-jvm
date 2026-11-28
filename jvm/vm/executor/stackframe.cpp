@@ -450,6 +450,7 @@ StackFrame::StackFrame()
 	pending_sync_held = false;
 	jit_checked = false;
 	jit_program = NULL;
+	single_step = false;
 }
 
 StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod method, lpClassLoader class_loader)
@@ -470,6 +471,7 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 	static_method = method->isStatic();
 	jit_checked = false;
 	jit_program = NULL;
+	single_step = false;
 }
 
 StackFrame::~StackFrame()
@@ -516,6 +518,7 @@ void StackFrame::init(lpVariant vars, int count)
 		throw new VMExecutorException("Frame storage is unavailable.");
 	}
 	op_stack = new (op_mem) OperStack(max_stack);
+	op_stack->debug_method = method->fullName ? method->fullName : "?";
 	local_var_table = new (lv_mem) LocalVarTable(max_local);
 	for (int i = 0; i < count; i++)
 	{
@@ -566,8 +569,12 @@ EventNotify StackFrame::Execute()
 	}
 	if (jit_program)
 	{
+		// The JIT walks its own instruction map, so a bytecode it delegates
+		// back to the interpreter must return after one instruction.
+		single_step = true;
 		return ExecuteJit(jit_program);
 	}
+	single_step = false;
 	return Interpret();
 }
 
@@ -627,7 +634,8 @@ EventNotify StackFrame::BeginInstruction()
 	last_pc = pc;
 	if (op_stack)
 	{
-		op_stack->debug_method = method && method->fullName ? method->fullName : "?";
+		// The method is fixed for the frame (set once in init); only the
+		// program counter changes between instructions.
 		op_stack->debug_pc = pc;
 	}
 	return EN_NOOP;
@@ -1472,16 +1480,22 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 
 EventNotify StackFrame::ExecuteCode()
 {
-	EventNotify pre = BeginInstruction();
-	if (pre != EN_NOOP)
-	{
-		return pre;
-	}
 	Slot s1, s2, s3;
 	int index = 0;
 	U2 u2 = 0;
 	LONG64 lValue,lValue2;
 	double dValue,dValue2;
+
+	// Dispatch inside this function: the per-bytecode call/return and
+	// prologue cost more than the instruction itself for the cheap opcodes.
+	// BeginInstruction still runs before every instruction, so safepoints,
+	// yields and injected exceptions behave exactly as before.
+next_instruction:
+	EventNotify pre = BeginInstruction();
+	if (pre != EN_NOOP)
+	{
+		return pre;
+	}
 	BYTE code = codes[pc++];
 	switch (code)
 	{
@@ -2724,7 +2738,11 @@ VMContext::pending_exception = CreateJavaException(
 		}
 		break;
 	}
-	return EN_NOOP;
+	if (single_step)
+	{
+		return EN_NOOP;
+	}
+	goto next_instruction;
 }
 
 bool StackFrame::HasPendingException() const
