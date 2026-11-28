@@ -3720,23 +3720,20 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		method_ref->resolved_method.store(method, std::memory_order_release);
 	}
 
-	vector<TypeDesc> type_desc;
-	TypeDesc result_desc;
-	if (!parse_method_desc_type(method->methodDesc->GetName(), type_desc, result_desc))
+	const MethodDescriptor *desc = method->GetDescriptor();
+	if (!desc)
 	{
 		return false;
 	}
+	const vector<TypeDesc> &type_desc = desc->arg_types;
+	const TypeDesc &result_desc = desc->result_desc;
 	// Annotation instances materialised from RuntimeVisibleAnnotations store
 	// their element values under "ann:<name>".  Element methods are abstract
 	// (no bytecode), so answer the call from the stored value.
 	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName &&
 	    !method->code_attr)
 	{
-		int ann_arg_slots = 0;
-		for (size_t ti = 0; ti < type_desc.size(); ti++)
-		{
-			ann_arg_slots += SlotWidth(type_desc[ti]);
-		}
+		const int ann_arg_slots = desc->arg_slots;
 		Slot ann_recv;
 		op_stack->top(ann_arg_slots, ann_recv);
 		lpObject ann_obj = NULL;
@@ -3883,12 +3880,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		Slot slot_this;
 		// long/double arguments occupy two stack slots; the receiver sits
 		// below all of them.
-		int arg_slots = 0;
-		for (size_t ti = 0; ti < type_desc.size(); ti++)
-		{
-			arg_slots += SlotWidth(type_desc[ti]);
-		}
-		op_stack->top(arg_slots, slot_this);
+		op_stack->top(desc->arg_slots, slot_this);
 		LPOBJECT_REF obj_ref = slot_this.heapPtr;
 		lpObject obj = NULL;
 		if (!obj_ref || !VMContext::object_heap->GetObject(obj_ref, obj))
@@ -4080,7 +4072,8 @@ if (method_ref->cached_receiver_class.load(std::memory_order_acquire) == receive
 // recognised once per Method by AnalyzeInline and cached in the method's
 // atomics, so the hot path is a single acquire load.
 bool StackFrame::TryInline(lpClass declaring, lpMethod method,
-                           vector<TypeDesc> &type_desc, TypeDesc &result_desc)
+                           const vector<TypeDesc> &type_desc,
+                           const TypeDesc &result_desc)
 {
 	(void)declaring;
 	if (!method || method->isStatic() || method->isSpecial())
@@ -4304,7 +4297,8 @@ bool StackFrame::TryInline(lpClass declaring, lpMethod method,
 	return false;
 }
 
-bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc)
+bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method,
+                                     const vector<TypeDesc> &type_desc)
 {
 	lpStackFrame frame = NULL;
 	thread_stack->AddFrame(clazz, method, frame);
@@ -4330,7 +4324,9 @@ bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method, vector<Type
 	return StackToLocal(frame, type_desc, !method->isStatic());
 }
 
-bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method, vector<TypeDesc> &type_desc, TypeDesc &result_desc)
+bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
+                                     const vector<TypeDesc> &type_desc,
+                                     const TypeDesc &result_desc)
 {
 	int count = static_cast<int>(type_desc.size());
 	const char *jni_name = method->GetJniName();
@@ -4815,7 +4811,7 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 } // namespace
 
 bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
-                              vector<TypeDesc> &call_args)
+                              const vector<TypeDesc> &call_args)
 {
 	std::map<int, LambdaInfo>::iterator it = g_lambdas.find(lambda_id);
 	if (it == g_lambdas.end())
@@ -4828,18 +4824,20 @@ bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
 		return false;
 	}
 
-	std::vector<TypeDesc> targs;
-	TypeDesc tret;
-	if (!parse_method_desc_type(info.target_method->methodDesc->GetName(), targs, tret))
+	const MethodDescriptor *target_desc = info.target_method->GetDescriptor();
+	if (!target_desc)
 	{
 		return false;
 	}
-	std::vector<TypeDesc> sam_args;
-	TypeDesc sam_ret;
-	if (!parse_method_desc_type(call_method->methodDesc->GetName(), sam_args, sam_ret))
+	const std::vector<TypeDesc> &targs = target_desc->arg_types;
+	const TypeDesc &tret = target_desc->result_desc;
+	const MethodDescriptor *call_desc = call_method->GetDescriptor();
+	if (!call_desc)
 	{
 		return false;
 	}
+	const std::vector<TypeDesc> &sam_args = call_desc->arg_types;
+	const TypeDesc &sam_ret = call_desc->result_desc;
 
 	int call_slots = 0;
 	for (size_t i = 0; i < call_args.size(); i++)
@@ -5258,7 +5256,8 @@ bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
 }
 
 bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
-                             vector<TypeDesc> &call_args, TypeDesc &result_desc)
+                             const vector<TypeDesc> &call_args,
+                             const TypeDesc &result_desc)
 {
 	LPOBJECT_REF handler_ref = NULL;
 	if (!object || !call_method || !call_method->methodDesc ||
@@ -5447,7 +5446,8 @@ bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
 	return true;
 }
 
-bool StackFrame::StackToLocal(lpStackFrame frame, vector<TypeDesc> &type_desc, bool this_var)
+bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
+                              bool this_var)
 {
 	Slot s1, s2;
 	int count = type_desc.size();

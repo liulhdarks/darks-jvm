@@ -439,12 +439,13 @@ jvalue JniInvokeMethod(JNIEnv *env, jobject receiver, jclass clazz,
 		return result;
 	}
 
-	std::vector<TypeDesc> type_desc;
-	TypeDesc result_desc;
-	if (!parse_method_desc_type(target->methodDesc->GetName(), type_desc, result_desc))
+	const MethodDescriptor *target_desc = target->GetDescriptor();
+	if (!target_desc)
 	{
 		return result;
 	}
+	const std::vector<TypeDesc> &type_desc = target_desc->arg_types;
+	const TypeDesc &result_desc = target_desc->result_desc;
 
 	std::vector<Slot> vars;
 	if (!isStatic)
@@ -487,12 +488,13 @@ std::vector<jvalue> ArgsFromVaList(jmethodID method, va_list ap)
 	{
 		return values;
 	}
-	std::vector<TypeDesc> type_desc;
-	TypeDesc result_desc;
-	if (!parse_method_desc_type(target->methodDesc->GetName(), type_desc, result_desc))
+	const MethodDescriptor *target_desc = target->GetDescriptor();
+	if (!target_desc)
 	{
 		return values;
 	}
+	const std::vector<TypeDesc> &type_desc = target_desc->arg_types;
+	const TypeDesc &result_desc = target_desc->result_desc;
 	for (size_t i = 0; i < type_desc.size(); i++)
 	{
 		jvalue value;

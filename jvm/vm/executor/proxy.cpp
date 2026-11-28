@@ -503,12 +503,13 @@ bool DarksVM_InvokeProxyHandler(JNIEnv *env, jobject proxy, lpMethod target,
 			return false;
 		}
 		jobject *slots = static_cast<jobject *>(array->array_var);
-		std::vector<TypeDesc> types;
-		TypeDesc result_desc;
-		if (!parse_method_desc_type(target->methodDesc->GetName(), types, result_desc))
+		const MethodDescriptor *target_desc = target->GetDescriptor();
+		if (!target_desc)
 		{
 			return false;
 		}
+		const std::vector<TypeDesc> &types = target_desc->arg_types;
+		const TypeDesc &result_desc = target_desc->result_desc;
 		for (size_t i = 0; i < args.size() && i < types.size(); i++)
 		{
 			DATA_TYPE type = types[i].check_array ? DT_ARRAY : types[i].data_type;

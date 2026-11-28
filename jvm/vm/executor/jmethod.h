@@ -3,11 +3,23 @@
 #include "vm/types.h"
 #include "vm/classfiles/constant.h"
 #include "vm/executor/attributes.h"
+#include "vm/executor/descriptor.h"
 #include "jclass.h"
 
 #include <atomic>
 
 namespace darksjit { struct Program; }
+
+// Parsed method descriptor, built once per Method and shared by every
+// invocation (and by reflection/JNI call paths).
+struct MethodDescriptor
+{
+	std::vector<TypeDesc> arg_types;
+	TypeDesc result_desc;
+	// Operand-stack slots occupied by the arguments; dispatch needs this on
+	// every call and it never changes.
+	int arg_slots;
+};
 
 class JVM_API Method : public CommonAttributes
 {
@@ -39,6 +51,9 @@ public:
 	// resolution.  A NULL binding means "resolve on next call".
 	std::atomic<void *> registered_native;
 	std::atomic<void *> native_binding;
+
+	// Lazily parsed method descriptor (NULL until first use).
+	std::atomic<MethodDescriptor *> descriptor;
 public:
 	Method();
 
@@ -69,6 +84,11 @@ public:
 	}
 
 	LPSTR GetJniName();
+
+	// Returns the shared parsed descriptor, or NULL when the descriptor is
+	// missing or malformed (the caller reports the same failure it would
+	// have produced by parsing inline).
+	const MethodDescriptor *GetDescriptor();
 };
 
 typedef Method *lpMethod;
