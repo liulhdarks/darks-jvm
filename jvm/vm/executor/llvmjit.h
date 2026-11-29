@@ -43,8 +43,11 @@ namespace darksllvm {
 // Returns:
 //   1  the frame keeps running: an invoked callee frame was pushed and the
 //      interpreter loop has to execute it; the body resumes later at exit_pc;
-//   2  the method reached a return instruction (exit_pc points at it), and the
-//      interpreter replays that single instruction;
+//   2  ireturn/areturn: the return value is still on the operand stack
+//      (exit_pc points at the return bytecode); the frame loop moves it to the
+//      caller frame (or the thread result) and pops this frame;
+//   8  _return: the frame loop pops this frame; a top-level frame records that
+//      the method returned;
 //   an EventNotify value (EN_YIELD / EN_SAFEPOINT / EN_EXCEPTION) when the
 //      per-instruction prologue asked to leave the compiled code;
 //   7  an exception was already routed by the interpreter step and has to be

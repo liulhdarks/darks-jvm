@@ -1501,6 +1501,9 @@ namespace {
 // exception tables and found no handler in this frame.
 const int LlvmStatusUnwind = 7;
 
+// darksllvm::Entry return value: the compiled body reached _return (no value).
+const int LlvmStatusReturnedVoid = 8;
+
 int LlvmPoll(void *frame, int *exit_pc, int *exit_op, int target_pc,
              int operand_index)
 {
@@ -1646,6 +1649,35 @@ int StackFrame::JitMonitor(int target_pc, int operand_index, int op,
 	return static_cast<int>(event);
 }
 
+EventNotify StackFrame::NativeReturn(bool has_value)
+{
+	// Same hand-off as the interpreter's ireturn/areturn/_return handlers: the
+	// compiled body left the value on the operand stack, so pop it here and
+	// give it to the caller frame or to the thread result.  Returning EN_POP
+	// makes the frame loop release this frame's monitors and free it.
+	if (has_value)
+	{
+		Slot value;
+		op_stack->pop(value);
+		if (prev_frame)
+		{
+			prev_frame->op_stack->push(value);
+		}
+		else
+		{
+			thread_stack->return_value = value;
+			thread_stack->return_wide = false;
+			thread_stack->has_return = true;
+		}
+	}
+	else if (!prev_frame)
+	{
+		thread_stack->has_return = true;
+		thread_stack->return_wide = false;
+	}
+	return EN_POP;
+}
+
 EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 {
 	int exit_pc = pc;
@@ -1671,11 +1703,13 @@ EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 	}
 	if (status == EN_POP)
 	{
-		// The compiled body stopped on a return instruction with the return
-		// value still on the operand stack; replay that one instruction so the
-		// ordinary return path (wide values, caller hand-off) runs.
-		single_step = true;
-		return Interpret();
+		// The compiled body stopped on ireturn/areturn with the value still on
+		// the operand stack; hand it over here instead of replaying the bytecode.
+		return NativeReturn(true);
+	}
+	if (status == LlvmStatusReturnedVoid)
+	{
+		return NativeReturn(false);
 	}
 	if (status == EN_YIELD || status == EN_SAFEPOINT)
 	{
