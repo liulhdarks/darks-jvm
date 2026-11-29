@@ -1497,11 +1497,22 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 
 namespace {
 
+// darksllvm::Entry return value: the interpreter step already ran the
+// exception tables and found no handler in this frame.
+const int LlvmStatusUnwind = 7;
+
 int LlvmPoll(void *frame, int *exit_pc, int *exit_op, int target_pc,
              int operand_index)
 {
 	return static_cast<StackFrame *>(frame)->JitPoll(exit_pc, exit_op,
 	                                                  target_pc, operand_index);
+}
+
+int LlvmStep(void *frame, int target_pc, int operand_index, int *exit_pc,
+             int *exit_op)
+{
+	return static_cast<StackFrame *>(frame)->JitStep(target_pc, operand_index,
+	                                                  exit_pc, exit_op);
 }
 
 } // namespace
@@ -1520,9 +1531,29 @@ int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
 	if (event == EN_NOOP && pc != target_pc)
 	{
 		// The prologue handled an injected exception inside this frame and
-		// jumped to its handler: the compiled body has to stop there.
-		return 1;
+		// jumped to its handler: deopt so the interpreter continues there.
+		return EN_RETURN;
 	}
+	return static_cast<int>(event);
+}
+
+int StackFrame::JitStep(int target_pc, int operand_index, int *exit_pc,
+                        int *exit_op)
+{
+	// Executes exactly one instruction (the invoke, field/constant access or
+	// cast at target_pc) through the interpreter's ordinary handler, which
+	// keeps virtual dispatch, native callees, synchronization, class
+	// initialization and exception-table unwinding unchanged.
+	pc = target_pc;
+	if (op_stack)
+	{
+		op_stack->setIndex(operand_index);
+	}
+	single_step = true;
+	EventNotify event = ExecuteCode();
+	single_step = false;
+	*exit_pc = pc;
+	*exit_op = op_stack ? op_stack->size() : 0;
 	return static_cast<int>(event);
 }
 
@@ -1533,9 +1564,22 @@ EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 	int status = program->entry(local_var_table->data(),
 	                            local_var_table->capacity(),
 	                            op_stack->data(), op_stack->capacity(),
-	                            exit_op, &exit_pc, &exit_op, this, &LlvmPoll);
+	                            exit_op, pc, &exit_pc, &exit_op, this,
+	                            &LlvmPoll, &LlvmStep);
 	pc = exit_pc;
 	op_stack->setIndex(exit_op);
+	if (status == EN_KEEP)
+	{
+		// A callee frame was pushed; the interpreter loop runs it first and
+		// then re-enters this frame at the published pc.
+		return EN_KEEP;
+	}
+	if (status == LlvmStatusUnwind)
+	{
+		// The interpreter step already ran the exception tables and found no
+		// handler here: unwind to the caller without another ExceptionEvent.
+		return EN_EXCEPTION;
+	}
 	if (status == EN_POP)
 	{
 		// The compiled body stopped on a return instruction with the return
@@ -5760,7 +5804,10 @@ bool StackFrame::ExecuteNewMultiArray(U2 index, int count)
 	Slot slot;
 	for (int i = 0; i < count; i++)
 	{
-		op_stack->top(i, slot);
+		// The operand stack holds the dimensions outermost first, so the
+		// deepest slot is dimension 0; CreateArrayDimension walks nums in
+		// that order.
+		op_stack->top(count - 1 - i, slot);
 		nums[i] = slot.iValue;
 	}
 	for (int i = 0; i < count; i++)

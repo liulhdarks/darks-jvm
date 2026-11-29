@@ -103,6 +103,12 @@ public:
 	// prologue the interpreter uses for the target instruction.
 	int JitPoll(int *exit_pc, int *exit_op, int target_pc, int operand_index);
 
+	// LLVM tier helper, called from generated code at a call instruction: it
+	// publishes the state and runs exactly that one instruction through the
+	// interpreter (virtual dispatch, native callees, monitors, exception
+	// tables) so the compiled body can resume at the published pc.
+	int JitStep(int target_pc, int operand_index, int *exit_pc, int *exit_op);
+
 private:
 
 	EventNotify ExecuteCode();
