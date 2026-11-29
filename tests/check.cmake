@@ -101,3 +101,30 @@ if(DEFINED EXPECT_TEXT3)
             "output:\n${all_output}")
     endif()
 endif()
+
+if(DEFINED EXPECT_TEXT4)
+    if(NOT all_output MATCHES "${EXPECT_TEXT4}")
+        message(FATAL_ERROR
+            "check.cmake: output did not match '${EXPECT_TEXT4}'\n"
+            "command: ${PROG} ${ARGS}\n"
+            "output:\n${all_output}")
+    endif()
+endif()
+
+if(DEFINED EXPECT_TEXT5)
+    if(NOT all_output MATCHES "${EXPECT_TEXT5}")
+        message(FATAL_ERROR
+            "check.cmake: output did not match '${EXPECT_TEXT5}'\n"
+            "command: ${PROG} ${ARGS}\n"
+            "output:\n${all_output}")
+    endif()
+endif()
+
+if(DEFINED EXPECT_TEXT6)
+    if(NOT all_output MATCHES "${EXPECT_TEXT6}")
+        message(FATAL_ERROR
+            "check.cmake: output did not match '${EXPECT_TEXT6}'\n"
+            "command: ${PROG} ${ARGS}\n"
+            "output:\n${all_output}")
+    endif()
+endif()

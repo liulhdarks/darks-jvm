@@ -132,6 +132,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BeansDemo.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWorkload.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitIntOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitCallOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -518,6 +519,27 @@ if(JAVAC)
                         "-DEXPECT_TEXT=jit\ mix=693600\ inst=1340433\ field=19900\ long=360309481165620\ double=26329073\ arr=1240\ rec=3628800\ div=-1\ choose=12"
                         "-DEXPECT_TEXT2=jit\ workload:\ ok"
                         "-DEXPECT_TEXT3=compiled JitWorkload.mix" -P "${CHECK}")
+
+            # Call path: a compiled caller delegates each invoke to the
+            # interpreter, resumes at the published pc with the callee's return
+            # value and catches a throwing callee through its own table.
+            add_test(NAME llvm_jit_calls_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitCallOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=calls\ loop=167772105\ d=22\ e=36\ f=42\ g=3628800\ h=5\ i=-7"
+                        "-DEXPECT_TEXT2=calls:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_calls_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitCallOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=calls\ loop=167772105\ d=22\ e=36\ f=42\ g=3628800\ h=5\ i=-7"
+                        "-DEXPECT_TEXT2=calls:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitCallOps.sumLoop"
+                        "-DEXPECT_TEXT4=compiled JitCallOps.poly"
+                        "-DEXPECT_TEXT5=compiled JitCallOps.iface"
+                        "-DEXPECT_TEXT6=compiled JitCallOps.guarded" -P "${CHECK}")
         endif()
 
         # module-info.class (CONSTANT_Module / CONSTANT_Package) must parse,

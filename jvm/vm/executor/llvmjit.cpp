@@ -41,11 +41,16 @@ namespace {
 enum
 {
 	STATUS_DEOPT = 0,
+	STATUS_KEEP = 1,         // == EN_KEEP: a callee frame was pushed
 	STATUS_RETURNED = 2,     // == EN_POP: the interpreter replays the return
 	STATUS_EXCEPTION = 3,    // == EN_EXCEPTION
 	STATUS_NOOP = 4,         // == EN_NOOP, only used by the poll helper
 	STATUS_YIELD = 5,        // == EN_YIELD
-	STATUS_SAFEPOINT = 6     // == EN_SAFEPOINT
+	STATUS_SAFEPOINT = 6,    // == EN_SAFEPOINT
+	// The interpreter step already ran the exception tables and found no
+	// handler in this frame; the caller loop must unwind without a second
+	// ExceptionEvent() (which would attach the stack trace twice).
+	STATUS_UNWIND = 7
 };
 
 struct ProgramPool
@@ -203,7 +208,11 @@ int OpLength(unsigned char op)
 	case if_acmpeq: case if_acmpne:
 	case ifnull: case ifnonnull:
 	case _goto:
+	case invokespecial: case invokestatic: case invokevirtual:
 		return 3;
+
+	case invokeinterface:
+		return 5;
 
 	default:
 		return -1;
@@ -296,8 +305,9 @@ public:
 	{
 		out = "define i32 @" + fn +
 			"(i8* %locals, i32 %local_cap, i8* %ops, i32 %op_cap, "
-			"i32 %op_in, i32* %exit_pc, i32* %exit_op, i8* %frame, "
-			"i32 (i8*, i32*, i32*, i32, i32)* %poll) {\n";
+			"i32 %op_in, i32 %pc_in, i32* %exit_pc, i32* %exit_op, "
+			"i8* %frame, i32 (i8*, i32*, i32*, i32, i32)* %poll, "
+			"i32 (i8*, i32, i32, i32*, i32*)* %step) {\n";
 		out += "entry:\n";
 		out += "  %sp = alloca i32, align 4\n";
 		out += "  %locals8 = bitcast i8* %locals to i64*\n";
@@ -309,9 +319,20 @@ public:
 		out += "  " + ok_local + " = icmp sge i32 %local_cap, " + Int(max_local) + "\n";
 		out += "  " + ok_ops + " = icmp sge i32 %op_cap, " + Int(max_stack) + "\n";
 		out += "  " + ok + " = and i1 " + ok_local + ", " + ok_ops + "\n";
-		out += "  br i1 " + ok + ", label %bc0, label %deopt\n";
+		out += "  br i1 " + ok + ", label %dispatch, label %deopt\n";
+		// Re-entry can land on any bytecode boundary: a call, a yield or a
+		// caught exception publishes the pc and the compiled body resumes
+		// there.  All state lives in the frame slots, so every block is a
+		// valid entry point.
+		out += "dispatch:\n";
+		out += "  switch i32 %pc_in, label %deopt [ ";
+		for (size_t i = 0; i < insns.size(); i++)
+		{
+			out += "i32 " + Int(insns[i].pc) + ", label %" + BcLabel(insns[i].pc) + " ";
+		}
+		out += "]\n";
 		out += "deopt:\n";
-		out += "  store i32 0, i32* %exit_pc, align 4\n";
+		out += "  store i32 %pc_in, i32* %exit_pc, align 4\n";
 		out += "  store i32 %op_in, i32* %exit_op, align 4\n";
 		out += "  ret i32 0\n";
 
@@ -319,6 +340,14 @@ public:
 		{
 			EmitInsn(insns[i]);
 		}
+		// Fall-through past the last instruction: the interpreter reports the
+		// frame as broken (pc >= code_length) exactly as it would have.
+		const int code_length = insns.empty() ? 0 : insns.back().next;
+		out += BcLabel(code_length) + ":\n";
+		out += "  store i32 " + Int(code_length) + ", i32* %exit_pc, align 4\n";
+		const std::string end_sp = LoadSp();
+		out += "  store i32 " + end_sp + ", i32* %exit_op, align 4\n";
+		out += "  ret i32 0\n";
 		out += "}\n";
 		return out;
 	}
@@ -712,6 +741,11 @@ private:
 			}
 			return;
 
+		case invokespecial: case invokestatic: case invokevirtual:
+		case invokeinterface:
+			EmitInvoke(d);
+			return;
+
 		case ireturn:
 		case areturn:
 		case _return:
@@ -724,6 +758,49 @@ private:
 			return;
 		}
 		out += "br label %" + BcLabel(d.next) + "\n";
+	}
+
+	void EmitInvoke(const Decoded &d)
+	{
+		// The interpreter runs exactly this one invoke.  It publishes the
+		// frame state, pushes a callee frame (EN_KEEP), catches in-frame
+		// (pc moves to the handler) or unwinds (EN_EXCEPTION).  The body
+		// resumes at the next bytecode only when the pc really advanced
+		// there; everything else hands the frame back to the interpreter.
+		const std::string sp = LoadSp();
+		const std::string ev = Temp();
+		out += "  " + ev + " = call i32 %step(i8* %frame, i32 " + Int(d.pc) +
+			", i32 " + sp + ", i32* %exit_pc, i32* %exit_op)\n";
+		const std::string done = Temp();
+		out += "  " + done + " = icmp eq i32 " + ev + ", " + Int(STATUS_NOOP) + "\n";
+		const std::string finished = Block("stepped");
+		const std::string event = Block("step_event");
+		out += "  br i1 " + done + ", label %" + finished + ", label %" + event + "\n";
+		out += event + ":\n";
+		const std::string is_exc = Temp();
+		out += "  " + is_exc + " = icmp eq i32 " + ev + ", " + Int(STATUS_EXCEPTION) + "\n";
+		const std::string unwind = Block("unwind");
+		const std::string propagate = Block("propagate");
+		out += "  br i1 " + is_exc + ", label %" + unwind + ", label %" + propagate + "\n";
+		out += unwind + ":\n";
+		out += "  ret i32 " + Int(STATUS_UNWIND) + "\n";
+		out += propagate + ":\n";
+		out += "  ret i32 " + ev + "\n";
+		out += finished + ":\n";
+		const std::string pc_out = Temp();
+		out += "  " + pc_out + " = load i32, i32* %exit_pc, align 4\n";
+		const std::string at_next = Temp();
+		out += "  " + at_next + " = icmp eq i32 " + pc_out + ", " + Int(d.next) + "\n";
+		const std::string resume = Block("resume");
+		const std::string leave = Block("leave");
+		out += "  br i1 " + at_next + ", label %" + resume + ", label %" + leave + "\n";
+		out += leave + ":\n";
+		out += "  ret i32 " + Int(STATUS_DEOPT) + "\n";
+		out += resume + ":\n";
+		const std::string depth = Temp();
+		out += "  " + depth + " = load i32, i32* %exit_op, align 4\n";
+		out += "  store i32 " + depth + ", i32* %sp, align 4\n";
+		out += "  br label %" + BcLabel(d.next) + "\n";
 	}
 
 	void EmitCondBranch(const Decoded &d, const std::string &cond)
@@ -780,11 +857,6 @@ bool BuildIr(lpMethod method, const std::string &fn, std::string &ir,
              std::string &why)
 {
 	lpCodeAttribute code = method->code_attr;
-	if (code->exception_length != 0 || code->exception_table)
-	{
-		why = "exception table";
-		return false;
-	}
 	if (code->code_length == 0 || code->code_length > 16384)
 	{
 		why = "code length";
@@ -811,6 +883,14 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why)
 	{
 		return false;
 	}
+
+	// Codegen through the one shared LLJIT is serialised.  Once callers become
+	// eligible a cold start compiles many methods from several carrier threads
+	// at once, and concurrent codegen corrupted the shared target/assembler
+	// state (SIGILL/SIGSEGV inside libLLVM).  Each method is compiled once, and
+	// the tier is opt-in, so the lock stays off the steady-state path.
+	static std::mutex compile_mutex;
+	std::lock_guard<std::mutex> compile_lock(compile_mutex);
 
 	std::string error;
 	llvm::orc::LLJIT *jit = GetJit(error);
