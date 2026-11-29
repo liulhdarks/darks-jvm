@@ -109,6 +109,12 @@ public:
 	// tables) so the compiled body can resume at the published pc.
 	int JitStep(int target_pc, int operand_index, int *exit_pc, int *exit_op);
 
+	// LLVM tier helper for monitorenter/monitorexit: runs the monitor operation
+	// on the frame's operand slots instead of delegating the single instruction
+	// to the interpreter.
+	int JitMonitor(int target_pc, int operand_index, int op, int *exit_pc,
+	               int *exit_op);
+
 private:
 
 	EventNotify ExecuteCode();

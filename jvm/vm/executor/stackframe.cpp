@@ -1515,6 +1515,13 @@ int LlvmStep(void *frame, int target_pc, int operand_index, int *exit_pc,
 	                                                  exit_pc, exit_op);
 }
 
+int LlvmMonitor(void *frame, int target_pc, int operand_index, int op,
+                int *exit_pc, int *exit_op)
+{
+	return static_cast<StackFrame *>(frame)->JitMonitor(target_pc, operand_index,
+	                                                    op, exit_pc, exit_op);
+}
+
 } // namespace
 
 int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
@@ -1576,6 +1583,69 @@ int StackFrame::JitStep(int target_pc, int operand_index, int *exit_pc,
 	return static_cast<int>(event);
 }
 
+int StackFrame::JitMonitor(int target_pc, int operand_index, int op,
+                           int *exit_pc, int *exit_op)
+{
+	// Runs monitorenter/monitorexit directly on the frame's operand slots and
+	// returns the same statuses as JitStep: EN_NOOP at the next pc (or after an
+	// in-frame handler moved the pc), EN_YIELD while parked on a contended
+	// enter (the retry re-enters the compiled body at this pc) or EN_EXCEPTION
+	// when no handler covers the frame.
+	pc = target_pc;
+	if (op_stack)
+	{
+		op_stack->setIndex(operand_index);
+	}
+	EventNotify event = EN_NOOP;
+	if (op == monitorenter)
+	{
+		Slot obj_slot;
+		op_stack->top(0, obj_slot);
+		if (!obj_slot.heapPtr)
+		{
+			VMContext::pending_exception = CreateJavaException(
+				"java/lang/NullPointerException", "monitorenter on null object");
+			event = ExceptionEvent();
+		}
+		else if (!Scheduler::Instance().MonitorEnter(this, obj_slot.heapPtr))
+		{
+			// Suspend; when granted the instruction is retried.  The
+			// objectref stays on the stack for the retry.
+			*exit_pc = pc;
+			*exit_op = op_stack->size();
+			return EN_YIELD;
+		}
+		else
+		{
+			Slot acquired_slot;
+			op_stack->pop(acquired_slot);
+			pc = target_pc + 1;
+		}
+	}
+	else
+	{
+		Slot obj_slot;
+		op_stack->pop(obj_slot);
+		if (obj_slot.heapPtr)
+		{
+			for (size_t i = monitors_held.size(); i > 0; i--)
+			{
+				if (monitors_held[i - 1].second == NULL &&
+				    monitors_held[i - 1].first == obj_slot.heapPtr)
+				{
+					monitors_held.erase(monitors_held.begin() + (i - 1));
+					break;
+				}
+			}
+			Scheduler::Instance().MonitorExit(obj_slot.heapPtr);
+		}
+		pc = target_pc + 1;
+	}
+	*exit_pc = pc;
+	*exit_op = op_stack ? op_stack->size() : 0;
+	return static_cast<int>(event);
+}
+
 EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 {
 	int exit_pc = pc;
@@ -1584,7 +1654,7 @@ EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 	                            local_var_table->capacity(),
 	                            op_stack->data(), op_stack->capacity(),
 	                            exit_op, pc, &exit_pc, &exit_op, this,
-	                            &LlvmPoll, &LlvmStep);
+	                            &LlvmPoll, &LlvmStep, &LlvmMonitor);
 	pc = exit_pc;
 	op_stack->setIndex(exit_op);
 	if (status == EN_KEEP)

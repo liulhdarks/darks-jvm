@@ -1,5 +1,7 @@
-// athrow and monitorenter stay outside the compiled subset, so thrower(),
-// caught() and syncBlock() must keep their semantics while interpreted.  The
+// athrow stays outside the compiled subset unless the method also contains a
+// monitor, where it completes the implicit handler of a synchronized block.
+// So thrower()/caught() keep running interpreted, while syncBlock() is compiled
+// through the monitor helper and must keep the interpreter's semantics.  The
 // size cap keeps oversized methods interpreted too, so big() must report a
 // code-length fallback and still run.
 public class JitWidenOps {

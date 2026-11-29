@@ -136,6 +136,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitArrayOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWidenOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitMonitorOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -603,11 +604,13 @@ if(JAVAC)
                         "-DEXPECT_TEXT5=compiled JitArrayOps.twoD"
                         "-DEXPECT_TEXT6=compiled JitArrayOps.bounds" -P "${CHECK}")
 
-            # athrow and monitorenter stay outside the compiled subset, so the
-            # methods that use them must still run correctly from the
-            # interpreter.  A method above DARKS_JVM_LLVM_JIT_MAX_CODE (2048 by
-            # default) stays interpreted, so big() must log a code-length
-            # fallback, and an explicit low cap must disable the tier.
+            # athrow is accepted only together with a monitor instruction (it completes
+            # the implicit handler of a synchronized block), so methods that
+            # merely throw keep running interpreted while syncBlock() is
+            # compiled and drives the monitor fast path.  A method above
+            # DARKS_JVM_LLVM_JIT_MAX_CODE (2048 by default) stays interpreted,
+            # so big() must log a code-length fallback, and an explicit low cap
+            # must disable the tier.
             add_test(NAME llvm_jit_widen_off
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                         "-DARGS=-cp;${CLASSES_DIR};JitWidenOps" -DEXPECT_RC=0
@@ -621,10 +624,35 @@ if(JAVAC)
                         "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=widen counter=28 twice=10 uncaught=1 handler=42 plain=1 big=2034"
                         "-DEXPECT_TEXT2=widen:\ ok"
-                        "-DEXPECT_TEXT3=fallback JitWidenOps.thrower.*opcode 191"
-                        "-DEXPECT_TEXT4=fallback JitWidenOps.syncBlock.*opcode 19[46]"
+                        "-DEXPECT_TEXT3=fallback JitWidenOps.thrower.*athrow without monitor"
+                        "-DEXPECT_TEXT4=compiled JitWidenOps.syncBlock"
                         "-DEXPECT_TEXT5=fallback JitWidenOps.big.*code length"
                         "-DEXPECT_TEXT6=compiled JitWidenOps.main" -P "${CHECK}")
+
+            # Monitor path: monitorenter/monitorexit run through a C++ helper in
+            # compiled code, so contention parking, recursion, the null-receiver
+            # exception and release-on-unwind must match the interpreter.
+            add_test(NAME llvm_jit_monitors_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitMonitorOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=monitor shared=4100 nest=4 nested=5 npe=11"
+                        "-DEXPECT_TEXT2=monitor:\ ok"
+                        -DTIMEOUT=120 -P "${CHECK}")
+
+            foreach(mp 1 4)
+                add_test(NAME llvm_jit_monitors_on_mp${mp}
+                    COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                            "-DARGS=-cp;${CLASSES_DIR};JitMonitorOps" -DEXPECT_RC=0
+                            "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1;DARKS_JVM_MP=${mp}"
+                            "-DEXPECT_TEXT=monitor shared=4100 nest=4 nested=5 npe=11"
+                            "-DEXPECT_TEXT2=monitor:\ ok"
+                            "-DEXPECT_TEXT3=compiled JitMonitorOps.bump"
+                            "-DEXPECT_TEXT4=compiled JitMonitorOps.nest"
+                            "-DEXPECT_TEXT5=compiled JitMonitorOps.nullEnter"
+                            "-DEXPECT_TEXT6=compiled JitMonitorOps.throwInside"
+                            -DTIMEOUT=120 -P "${CHECK}")
+            endforeach()
 
             add_test(NAME llvm_jit_max_code
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
