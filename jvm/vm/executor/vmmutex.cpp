@@ -137,3 +137,62 @@ VMLock::~VMLock()
 		t_fast_inflight.fetch_sub(1, std::memory_order_seq_cst);
 	}
 }
+
+VMLockSuspension VMLockSuspend()
+{
+	VMLockSuspension saved;
+	saved.depth = t_vm_lock_depth;
+	saved.physical = t_mutex_held;
+	if (saved.depth <= 0)
+	{
+		return saved;
+	}
+	t_vm_lock_depth = 0;
+	if (t_mutex_held)
+	{
+		t_mutex_held = false;
+		VMMutex().unlock();
+	}
+	else
+	{
+		t_fast_inflight.fetch_sub(1, std::memory_order_seq_cst);
+	}
+	return saved;
+}
+
+void VMLockResume(const VMLockSuspension &saved)
+{
+	if (saved.depth <= 0)
+	{
+		return;
+	}
+	if (!t_collector_thread)
+	{
+		if (!t_heap_registration.active)
+		{
+			t_heap_registration.active = true;
+			t_heap_threads.fetch_add(1, std::memory_order_seq_cst);
+		}
+		while (t_fast_inflight.load(std::memory_order_seq_cst) != 0)
+		{
+			std::this_thread::yield();
+		}
+		// The coroutine may have been resumed on another carrier, and a
+		// concurrent collection may have started while it was parked, so the
+		// fast path is only valid if it is still the sole heap thread.
+		if (!saved.physical &&
+		    Scheduler::Instance().Parallelism() <= 1 &&
+		    t_heap_threads.load(std::memory_order_seq_cst) == 1 &&
+		    !t_gc_concurrent.load(std::memory_order_seq_cst))
+		{
+			t_fast_inflight.fetch_add(1, std::memory_order_seq_cst);
+			t_vm_lock_depth = saved.depth;
+			return;
+		}
+	}
+	Scheduler::EnterVMLockWait();
+	VMMutex().lock();
+	t_mutex_held = true;
+	t_vm_lock_depth = saved.depth;
+	Scheduler::ExitVMLockWait();
+}

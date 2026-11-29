@@ -5,6 +5,7 @@
 #include "exec_common.h"
 #include "objectheap.h"
 #include "scheduler.h"
+#include "vmmutex.h"
 #include "vmpool.h"
 
 #include <new>
@@ -328,6 +329,13 @@ EventNotify ThreadStack::executeNested(lpClass clazz, lpMethod method, lpVariant
 	Scheduler &sched = Scheduler::Instance();
 	while (result == EN_YIELD || result == EN_SAFEPOINT)
 	{
+		// The suspended Java code may run under the global VM mutex (a class
+		// initialiser resolved from getstatic/putstatic does).  Hand the mutex
+		// back while parked: another carrier that needs it - including the one
+		// that has to release a lock the initialiser waits for - would block
+		// forever otherwise, and the guard would unwind on whatever carrier
+		// resumes this coroutine.
+		VMLockSuspension suspended = VMLockSuspend();
 		// Other coroutines (including GC) must be able to run while this
 		// invocation is parked, so the carrier thread is not "in native"
 		// during the wait.
@@ -336,6 +344,7 @@ EventNotify ThreadStack::executeNested(lpClass clazz, lpMethod method, lpVariant
 			? sched.CompleteSafepoint()
 			: sched.AwaitCurrentResume(this);
 		sched.EnterNative();
+		VMLockResume(suspended);
 		if (!progressed)
 		{
 			break;

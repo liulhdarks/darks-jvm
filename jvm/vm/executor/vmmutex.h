@@ -50,3 +50,19 @@ private:
 	VMLock(const VMLock &);
 	VMLock &operator=(const VMLock &);
 };
+
+// State kept while VMMutex() is handed back to other threads.
+struct VMLockSuspension
+{
+	int depth;
+	bool physical;
+};
+
+// Hand VMMutex() (and this OS thread's recursion depth) back while a
+// coroutine parks inside code that runs under the lock, such as a class
+// initialiser resolved from getstatic.  Parking with the mutex owned would
+// block every other carrier, and the guard would unwind on whatever carrier
+// resumes the coroutine.  VMLockResume reacquires the lock on the thread that
+// continues the coroutine, following the same fast-path rules as VMLock.
+VMLockSuspension VMLockSuspend();
+void VMLockResume(const VMLockSuspension &suspension);
