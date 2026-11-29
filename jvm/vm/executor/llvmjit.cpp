@@ -135,6 +135,34 @@ int ReadMinWork()
 	return static_cast<int>(parsed);
 }
 
+// Materialising one method is not linear in its bytecode: the IR is roughly
+// 200 bytes per bytecode and both the O2 pipeline and LLJIT's codegen grow
+// faster than that, so a 1.3 KB method already costs 0.3 s while the 4.5 KB
+// CharacterDataLatin1.<clinit> costs 4.2 s (3.6 s in lookup alone).  A method
+// above the cap stays interpreted, which keeps the worst case of one
+// compilation bounded and lets the hit threshold and the work floor stay low.
+// 2048 keeps every method a petclinic cold start compiles (the largest is
+// 1274 bytes, 0.31 s) and excludes the 4.5 KB outlier.
+int ReadMaxCode()
+{
+	const char *value = getenv("DARKS_JVM_LLVM_JIT_MAX_CODE");
+	if (!value || !value[0])
+	{
+		return 2048;
+	}
+	char *end = NULL;
+	long parsed = strtol(value, &end, 10);
+	if (end == value || parsed <= 0)
+	{
+		return 2048;
+	}
+	if (parsed > 16384)
+	{
+		parsed = 16384;
+	}
+	return static_cast<int>(parsed);
+}
+
 bool Verbose()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_VERBOSE");
@@ -917,7 +945,8 @@ bool BuildIr(lpMethod method, const std::string &fn, std::string &ir,
              std::string &why)
 {
 	lpCodeAttribute code = method->code_attr;
-	if (code->code_length == 0 || code->code_length > 16384)
+	static const int max_code = ReadMaxCode();
+	if (code->code_length == 0 || code->code_length > max_code)
 	{
 		why = "code length";
 		return false;

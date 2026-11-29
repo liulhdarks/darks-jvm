@@ -135,6 +135,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitCallOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitArrayOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWidenOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -601,6 +602,38 @@ if(JAVAC)
                         "-DEXPECT_TEXT4=compiled JitArrayOps.bytes"
                         "-DEXPECT_TEXT5=compiled JitArrayOps.twoD"
                         "-DEXPECT_TEXT6=compiled JitArrayOps.bounds" -P "${CHECK}")
+
+            # athrow and monitorenter stay outside the compiled subset, so the
+            # methods that use them must still run correctly from the
+            # interpreter.  A method above DARKS_JVM_LLVM_JIT_MAX_CODE (2048 by
+            # default) stays interpreted, so big() must log a code-length
+            # fallback, and an explicit low cap must disable the tier.
+            add_test(NAME llvm_jit_widen_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitWidenOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=widen counter=28 twice=10 uncaught=1 handler=42 plain=1 big=2034"
+                        "-DEXPECT_TEXT2=widen:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_widen_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitWidenOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=widen counter=28 twice=10 uncaught=1 handler=42 plain=1 big=2034"
+                        "-DEXPECT_TEXT2=widen:\ ok"
+                        "-DEXPECT_TEXT3=fallback JitWidenOps.thrower.*opcode 191"
+                        "-DEXPECT_TEXT4=fallback JitWidenOps.syncBlock.*opcode 19[46]"
+                        "-DEXPECT_TEXT5=fallback JitWidenOps.big.*code length"
+                        "-DEXPECT_TEXT6=compiled JitWidenOps.main" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_max_code
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitIntOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_MAX_CODE=64;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=intops\ a=7056\ b=1877074044\ c=935750\ d=2549"
+                        "-DEXPECT_TEXT2=intops:\ ok"
+                        "-DEXPECT_TEXT3=fallback JitIntOps.main.*code length"
+                        "-DEXPECT_NO_TEXT=compiled JitIntOps.main" -P "${CHECK}")
         endif()
 
         # module-info.class (CONSTANT_Module / CONSTANT_Package) must parse,
