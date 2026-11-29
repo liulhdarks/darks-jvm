@@ -206,19 +206,36 @@ bool Class::initialize(bool load_super)
 	{
 		return true;
 	}
-	lpVMExecutor exec = new VMExecutor();
-	exec->Initialize();
-	try
+	// Run <clinit> on the requesting thread's coroutine when one is executing
+	// on this very stack.  A nested VMExecutor deliberately clears the
+	// coroutine binding, and blocking primitives inside <clinit> then cannot
+	// park: Object.wait() returned without suspending, and a lock() waiting
+	// for another thread's owner field retried forever at 100% CPU instead of
+	// yielding.  executeNested keeps the frame on the coroutine's stack and
+	// parks/resumes it like any other blocking call; it also hands the global
+	// VM mutex back while the initialiser is parked, which is what lets the
+	// thread that owns the awaited lock run.
+	ThreadStack *current = Scheduler::CurrentStack();
+	if (current && current == DarksVM_ActiveThreadStack())
 	{
-		exec->Execute(this, clinitMethod);
+		current->executeNested(this, clinitMethod, NULL, 0);
 	}
-	catch (...)
+	else
 	{
+		lpVMExecutor exec = new VMExecutor();
+		exec->Initialize();
+		try
+		{
+			exec->Execute(this, clinitMethod);
+		}
+		catch (...)
+		{
+			delete exec;
+			initialization_failed = true;
+			throw;
+		}
 		delete exec;
-		initialization_failed = true;
-		throw;
 	}
-	delete exec;
 	LPOBJECT_REF thrown = VMContext::pending_exception;
 	if (thrown)
 	{

@@ -185,6 +185,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/m3semantics/M3SemOk.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/m3semantics/M3SemanticsChecks.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/m3semantics/M3InheritableChecks.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/m3semantics/ClinitWaitChecks.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkIdentityHashMapTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkWeakReferenceTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkReflectArrayTest.java"
@@ -436,6 +437,20 @@ if(JAVAC)
                     -DEXPECT_RC=0
                     "-DEXPECT_TEXT=m3\ init\ checks=[0-9]+\ failures=0"
                     "-DEXPECT_TEXT2=m3\ init:\ ok" -P "${CHECK}")
+
+            # A <clinit> that has to wait for a lock owned by another thread
+            # must park the initialising thread.  Running it on a nested
+            # executor dropped the coroutine binding, so Object.wait()
+            # returned without suspending and the clinit spun at 100% CPU
+            # while holding the lock's monitor.
+            add_test(NAME clinit_wait_mp${mp}
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DPROG=${CMAKE_COMMAND}"
+                    "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};ClinitWaitChecks"
+                    -DEXPECT_RC=0
+                    "-DEXPECT_TEXT=clinit\ wait\ checks=[0-9]+\ failures=0"
+                    "-DEXPECT_TEXT2=clinit\ wait:\ ok"
+                    -DTIMEOUT=60 -P "${CHECK}")
         endforeach()
 
 
