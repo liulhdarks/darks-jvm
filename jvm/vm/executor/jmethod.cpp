@@ -18,6 +18,9 @@ Method::Method()
 	jit_state.store(0);
 	jit_hit_count.store(0);
 	jit_program.store(NULL);
+	llvm_state.store(0);
+	llvm_hit_count.store(0);
+	llvm_program.store(NULL);
 	inline_kind.store(0);
 	inline_cp.store(0);
 	registered_native.store(NULL);

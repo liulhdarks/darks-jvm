@@ -3,6 +3,7 @@
 #include "vm/exceptions.h"
 #include "code.h"
 #include "jit.h"
+#include "llvmjit.h"
 #include "vm/classfiles/constant.h"
 #include "context.h"
 #include "utils/DebugUtils.h"
@@ -450,6 +451,8 @@ StackFrame::StackFrame()
 	pending_sync_held = false;
 	jit_checked = false;
 	jit_program = NULL;
+	llvm_checked = false;
+	llvm_program = NULL;
 	single_step = false;
 }
 
@@ -471,6 +474,8 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 	static_method = method->isStatic();
 	jit_checked = false;
 	jit_program = NULL;
+	llvm_checked = false;
+	llvm_program = NULL;
 	single_step = false;
 }
 
@@ -561,6 +566,18 @@ EventNotify StackFrame::Execute()
 	if (!inited)
 	{
 		init();
+	}
+	if (!llvm_checked)
+	{
+		llvm_checked = true;
+		llvm_program = darksllvm::Acquire(method);
+	}
+	if (llvm_program)
+	{
+		// Compiled code owns its own pc map and never delegates back to the
+		// interpreter mid-instruction; every exit publishes pc and depth.
+		single_step = false;
+		return ExecuteLlvm(llvm_program);
 	}
 	if (!jit_checked)
 	{
@@ -1476,6 +1493,68 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 			return Interpret();
 		}
 	}
+}
+
+namespace {
+
+int LlvmPoll(void *frame, int *exit_pc, int *exit_op, int target_pc,
+             int operand_index)
+{
+	return static_cast<StackFrame *>(frame)->JitPoll(exit_pc, exit_op,
+	                                                  target_pc, operand_index);
+}
+
+} // namespace
+
+int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
+                        int operand_index)
+{
+	pc = target_pc;
+	if (op_stack)
+	{
+		op_stack->setIndex(operand_index);
+	}
+	EventNotify event = BeginInstruction();
+	*exit_pc = pc;
+	*exit_op = op_stack ? op_stack->size() : 0;
+	if (event == EN_NOOP && pc != target_pc)
+	{
+		// The prologue handled an injected exception inside this frame and
+		// jumped to its handler: the compiled body has to stop there.
+		return 1;
+	}
+	return static_cast<int>(event);
+}
+
+EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
+{
+	int exit_pc = pc;
+	int exit_op = op_stack ? op_stack->size() : 0;
+	int status = program->entry(local_var_table->data(),
+	                            local_var_table->capacity(),
+	                            op_stack->data(), op_stack->capacity(),
+	                            exit_op, &exit_pc, &exit_op, this, &LlvmPoll);
+	pc = exit_pc;
+	op_stack->setIndex(exit_op);
+	if (status == EN_POP)
+	{
+		// The compiled body stopped on a return instruction with the return
+		// value still on the operand stack; replay that one instruction so the
+		// ordinary return path (wide values, caller hand-off) runs.
+		single_step = true;
+		return Interpret();
+	}
+	if (status == EN_YIELD || status == EN_SAFEPOINT)
+	{
+		return static_cast<EventNotify>(status);
+	}
+	if (status == EN_EXCEPTION)
+	{
+		return ExceptionEvent();
+	}
+	// Deopt: continue in the interpreter from the published pc.
+	single_step = false;
+	return Interpret();
 }
 
 EventNotify StackFrame::ExecuteCode()

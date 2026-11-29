@@ -9,6 +9,7 @@
 #include <atomic>
 
 namespace darksjit { struct Program; }
+namespace darksllvm { struct Program; }
 
 // Parsed method descriptor, built once per Method and shared by every
 // invocation (and by reflection/JNI call paths).
@@ -41,6 +42,12 @@ public:
 	std::atomic<int> jit_state;
 	std::atomic<int> jit_hit_count;
 	std::atomic<const darksjit::Program *> jit_program;
+
+	// LLVM tier state, same protocol: 0 = never invoked, 1 = a coroutine is
+	// compiling, 2 = program published, 3 = outside the supported subset.
+	std::atomic<int> llvm_state;
+	std::atomic<int> llvm_hit_count;
+	std::atomic<const darksllvm::Program *> llvm_program;
 
 	// Bounded inlining plan (see StackFrame::TryInline).  inline_kind is 0
 	// until analysed; inline_cp holds the getfield/putfield constant index.

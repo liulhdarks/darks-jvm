@@ -131,6 +131,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/ProxyDemo.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BeansDemo.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWorkload.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitIntOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -492,6 +493,32 @@ if(JAVAC)
                     "-DENV_VARS=DARKS_JVM_JIT=1;DARKS_JVM_JIT_THRESHOLD=1000"
                     "-DEXPECT_TEXT=jit\ mix=.*\ failures=0"
                     "-DEXPECT_TEXT2=jit\ workload:\ ok" -P "${CHECK}")
+
+        # LLVM tier: compiled methods must produce the interpreter's results.
+        if(DARKS_JVM_LLVM_JIT)
+            add_test(NAME llvm_jit_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitIntOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=intops\ a=7056\ b=1877074044\ c=935750\ d=2549"
+                        "-DEXPECT_TEXT2=intops:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitIntOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=intops\ a=7056\ b=1877074044\ c=935750\ d=2549"
+                        "-DEXPECT_TEXT2=intops:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitIntOps.trunc" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_workload
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitWorkload" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=jit\ mix=693600\ inst=1340433\ field=19900\ long=360309481165620\ double=26329073\ arr=1240\ rec=3628800\ div=-1\ choose=12"
+                        "-DEXPECT_TEXT2=jit\ workload:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitWorkload.mix" -P "${CHECK}")
+        endif()
 
         # module-info.class (CONSTANT_Module / CONSTANT_Package) must parse,
         # and a class inside the module must still run from the classpath.
