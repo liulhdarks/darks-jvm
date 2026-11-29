@@ -1552,6 +1552,25 @@ int StackFrame::JitStep(int target_pc, int operand_index, int *exit_pc,
 	single_step = true;
 	EventNotify event = ExecuteCode();
 	single_step = false;
+	if (event == EN_NOOP && thread_stack)
+	{
+		// A blocking primitive marks the coroutine as parked or interrupted and
+		// still reports success, so the interpreter relies on the next
+		// instruction boundary to surface it.  The compiled body can run a long
+		// straight-line stretch first, which would leave a parked coroutine
+		// executing; surface the event here, at the call site.
+		if (thread_stack->injected_exception)
+		{
+			VMContext::pending_exception = thread_stack->injected_exception;
+			thread_stack->injected_exception = NULL;
+			event = ExceptionEvent();
+		}
+		else if (thread_stack->yield_pending)
+		{
+			thread_stack->yield_pending = false;
+			event = EN_YIELD;
+		}
+	}
 	*exit_pc = pc;
 	*exit_op = op_stack ? op_stack->size() : 0;
 	return static_cast<int>(event);

@@ -8,7 +8,8 @@
 // A hot method is translated from bytecode to LLVM IR and compiled to native
 // code with ORC (LLJIT).  The accepted subset is integer/control-flow
 // instructions plus the operations the interpreter has to perform anyway:
-// invokes, field and constant access, casts and arraylength.  Those are not
+// invokes, field and constant access, casts, arraylength, allocation and array
+// element access.  Those are not
 // translated; the generated code asks the interpreter to run exactly that one
 // instruction, so virtual dispatch, native callees, synchronization, class
 // initialisation, GC barriers and exception-table unwinding keep their usual
@@ -23,6 +24,8 @@
 //   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 50)
 //   DARKS_JVM_LLVM_JIT_MIN_WORK=N      interpreted bytecodes before compiling
 //                                      (default 20000, 0 disables the floor)
+//   DARKS_JVM_LLVM_JIT_MAX_CODE=N      largest bytecode length that is
+//                                      compiled (default 2048)
 //   DARKS_JVM_LLVM_JIT_VERBOSE=1       log compiled/fallback decisions
 namespace darksllvm {
 
