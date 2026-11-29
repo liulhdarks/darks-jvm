@@ -13,11 +13,14 @@
 // translated; the generated code asks the interpreter to run exactly that one
 // instruction, so virtual dispatch, native callees, synchronization, class
 // initialisation, GC barriers and exception-table unwinding keep their usual
-// semantics.  Everything else keeps using the interpreter or the lightweight
-// threaded tier.  The generated body reads and writes the frame's existing
-// local and operand slot arrays, so the conservative GC root scan, safepoints
-// and the exception tables keep working unchanged, and the body can be
-// re-entered at any bytecode boundary after a call, yield or caught exception.
+// semantics.  monitorenter/monitorexit run through a dedicated C++ helper on
+// the frame's operand slots, and athrow is accepted only in methods that also
+// contain a monitor (javac's implicit handler for a synchronized block).
+// Everything else keeps using the interpreter or the lightweight threaded
+// tier.  The generated body reads and writes the frame's existing local and
+// operand slot arrays, so the conservative GC root scan, safepoints and the
+// exception tables keep working unchanged, and the body can be re-entered at
+// any bytecode boundary after a call, yield or caught exception.
 //
 // Configuration (read once per process):
 //   DARKS_JVM_LLVM_JIT=1|on|true       enable (default: disabled)
@@ -47,13 +50,20 @@ namespace darksllvm {
 //   7  an exception was already routed by the interpreter step and has to be
 //      propagated to the caller without running the tables again;
 //   0  the frame must continue in the interpreter at exit_pc.
+//
+// The monitor helper runs monitorenter/monitorexit itself on the frame's
+// operand slots instead of delegating the instruction to the interpreter; `op`
+// is the bytecode (monitorenter or monitorexit).
 typedef int (*Entry)(void *locals, int local_cap, void *operands,
                      int operand_cap, int operand_index, int pc_in,
                      int *exit_pc, int *exit_operand_index, void *frame,
                      int (*poll)(void *frame, int *exit_pc, int *exit_op,
                                  int target_pc, int operand_index),
                      int (*step)(void *frame, int target_pc, int operand_index,
-                                 int *exit_pc, int *exit_op));
+                                 int *exit_pc, int *exit_op),
+                     int (*monitor)(void *frame, int target_pc,
+                                    int operand_index, int op,
+                                    int *exit_pc, int *exit_op));
 
 struct Program
 {

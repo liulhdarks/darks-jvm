@@ -282,6 +282,10 @@ int OpLength(unsigned char op)
 	case ldc:
 		return 2;
 
+	case monitorenter: case monitorexit:
+	case athrow:
+		return 1;
+
 	case arraylength:
 	case iaload: case laload: case faload: case daload:
 	case aaload: case baload: case caload: case saload:
@@ -297,6 +301,14 @@ int OpLength(unsigned char op)
 bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string &why)
 {
 	int pc = 0;
+	// athrow only enters the subset to complete the implicit handler javac
+	// wraps around a synchronized block (monitorexit + athrow).  Compiling
+	// every method that merely contains a throw would move invoke-heavy
+	// exception paths from the interpreter's inline dispatch into compiled
+	// bodies that call back once per instruction, costing cold-start time
+	// without helping the monitors.
+	bool has_athrow = false;
+	bool has_monitor = false;
 	while (pc < length)
 	{
 		const int start = pc;
@@ -313,6 +325,14 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 		{
 			why = "truncated bytecode";
 			return false;
+		}
+		if (op == athrow)
+		{
+			has_athrow = true;
+		}
+		else if (op == monitorenter || op == monitorexit)
+		{
+			has_monitor = true;
 		}
 		Decoded d;
 		d.pc = start;
@@ -364,6 +384,11 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 		out.push_back(d);
 		pc = d.next;
 	}
+	if (has_athrow && !has_monitor)
+	{
+		why = "athrow without monitor";
+		return false;
+	}
 	return !out.empty();
 }
 
@@ -382,7 +407,8 @@ public:
 			"(i8* %locals, i32 %local_cap, i8* %ops, i32 %op_cap, "
 			"i32 %op_in, i32 %pc_in, i32* %exit_pc, i32* %exit_op, "
 			"i8* %frame, i32 (i8*, i32*, i32*, i32, i32)* %poll, "
-			"i32 (i8*, i32, i32, i32*, i32*)* %step) {\n";
+			"i32 (i8*, i32, i32, i32*, i32*)* %step, "
+			"i32 (i8*, i32, i32, i32, i32*, i32*)* %monitor) {\n";
 		out += "entry:\n";
 		out += "  %sp = alloca i32, align 4\n";
 		out += "  %locals8 = bitcast i8* %locals to i64*\n";
@@ -830,6 +856,18 @@ private:
 			EmitStep(d);
 			return;
 
+		case monitorenter: case monitorexit:
+			EmitMonitor(d);
+			return;
+
+		case athrow:
+			// The interpreter's throw handler runs the exception tables; the
+			// body deopts to the handler pc or unwinds.  This is what makes a
+			// method with a synchronized block compilable: javac wraps the
+			// block's implicit handler in monitorexit + athrow.
+			EmitStep(d);
+			return;
+
 		case ireturn:
 		case areturn:
 		case _return:
@@ -859,6 +897,28 @@ private:
 		const std::string ev = Temp();
 		out += "  " + ev + " = call i32 %step(i8* %frame, i32 " + Int(d.pc) +
 			", i32 " + sp + ", i32* %exit_pc, i32* %exit_op)\n";
+		EmitHelperTail(d, ev);
+	}
+
+	void EmitMonitor(const Decoded &d)
+	{
+		// monitorenter/monitorexit run through a small C++ helper that owns the
+		// operand slot bookkeeping and the scheduler monitor calls, so a
+		// synchronized block inside a compiled method no longer round-trips
+		// through the interpreter.  A contended enter parks the coroutine and
+		// re-enters the body at this pc; a null receiver raises the same
+		// exception the interpreter would.
+		const std::string sp = LoadSp();
+		const std::string ev = Temp();
+		out += "  " + ev + " = call i32 %monitor(i8* %frame, i32 " + Int(d.pc) +
+			", i32 " + sp + ", i32 " + Int(d.op) +
+			", i32* %exit_pc, i32* %exit_op)\n";
+		EmitHelperTail(d, ev);
+	}
+
+	// Shared exit logic for the interpreter-delegated and monitor helpers.
+	void EmitHelperTail(const Decoded &d, const std::string &ev)
+	{
 		const std::string done = Temp();
 		out += "  " + done + " = icmp eq i32 " + ev + ", " + Int(STATUS_NOOP) + "\n";
 		const std::string finished = Block("stepped");
