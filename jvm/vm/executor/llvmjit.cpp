@@ -42,7 +42,7 @@ enum
 {
 	STATUS_DEOPT = 0,
 	STATUS_KEEP = 1,         // == EN_KEEP: a callee frame was pushed
-	STATUS_RETURNED = 2,     // == EN_POP: the interpreter replays the return
+	STATUS_RETURNED = 2,     // == EN_POP, value on the operand stack
 	STATUS_EXCEPTION = 3,    // == EN_EXCEPTION
 	STATUS_NOOP = 4,         // == EN_NOOP, only used by the poll helper
 	STATUS_YIELD = 5,        // == EN_YIELD
@@ -50,7 +50,9 @@ enum
 	// The interpreter step already ran the exception tables and found no
 	// handler in this frame; the caller loop must unwind without a second
 	// ExceptionEvent() (which would attach the stack trace twice).
-	STATUS_UNWIND = 7
+	STATUS_UNWIND = 7,
+	// _return: no value to hand to the caller, the frame loop only pops.
+	STATUS_RETURNED_VOID = 8
 };
 
 struct ProgramPool
@@ -599,12 +601,12 @@ private:
 		AdjustSp(count);
 	}
 
-	void EmitExit(int pc)
+	void EmitExit(int pc, int status)
 	{
 		out += "  store i32 " + Int(pc) + ", i32* %exit_pc, align 4\n";
 		const std::string sp = LoadSp();
 		out += "  store i32 " + sp + ", i32* %exit_op, align 4\n";
-		out += "  ret i32 " + Int(STATUS_RETURNED) + "\n";
+		out += "  ret i32 " + Int(status) + "\n";
 	}
 
 	// Emits a poll block for a back edge into `target` and returns its label.
@@ -870,8 +872,11 @@ private:
 
 		case ireturn:
 		case areturn:
+			EmitExit(d.pc, STATUS_RETURNED);
+			return;
+
 		case _return:
-			EmitExit(d.pc);
+			EmitExit(d.pc, STATUS_RETURNED_VOID);
 			return;
 
 		default:
