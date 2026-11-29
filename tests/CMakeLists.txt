@@ -133,6 +133,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWorkload.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitIntOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitCallOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -540,6 +541,28 @@ if(JAVAC)
                         "-DEXPECT_TEXT4=compiled JitCallOps.poly"
                         "-DEXPECT_TEXT5=compiled JitCallOps.iface"
                         "-DEXPECT_TEXT6=compiled JitCallOps.guarded" -P "${CHECK}")
+
+            # Field and constant path: getfield/putfield/getstatic/putstatic,
+            # ldc, checkcast, instanceof and arraylength are delegated to the
+            # interpreter for one instruction; a null or mismatched access is
+            # caught by the caller's table.
+            add_test(NAME llvm_jit_fields_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitFieldOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=fields\ s=8,9,9\ f=10\ rv=10\ len=7\ const=9\ big=100007\ cast=5,-1\ inst=3,-2\ npe=-3"
+                        "-DEXPECT_TEXT2=fields:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_fields_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitFieldOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=fields\ s=8,9,9\ f=10\ rv=10\ len=7\ const=9\ big=100007\ cast=5,-1\ inst=3,-2\ npe=-3"
+                        "-DEXPECT_TEXT2=fields:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitFieldOps.statics"
+                        "-DEXPECT_TEXT4=compiled JitFieldOps.fields"
+                        "-DEXPECT_TEXT5=compiled JitFieldOps.count"
+                        "-DEXPECT_TEXT6=compiled JitFieldOps.guardNull" -P "${CHECK}")
         endif()
 
         # module-info.class (CONSTANT_Module / CONSTANT_Package) must parse,

@@ -7,9 +7,11 @@
 //
 // A hot method is translated from bytecode to LLVM IR and compiled to native
 // code with ORC (LLJIT).  The accepted subset is integer/control-flow
-// instructions plus the four invoke opcodes; every invoke is handed to the
-// interpreter for exactly one instruction, so virtual dispatch, native
-// callees, synchronization and exception-table unwinding keep their usual
+// instructions plus the operations the interpreter has to perform anyway:
+// invokes, field and constant access, casts and arraylength.  Those are not
+// translated; the generated code asks the interpreter to run exactly that one
+// instruction, so virtual dispatch, native callees, synchronization, class
+// initialisation, GC barriers and exception-table unwinding keep their usual
 // semantics.  Everything else keeps using the interpreter or the lightweight
 // threaded tier.  The generated body reads and writes the frame's existing
 // local and operand slot arrays, so the conservative GC root scan, safepoints
@@ -18,7 +20,7 @@
 //
 // Configuration (read once per process):
 //   DARKS_JVM_LLVM_JIT=1|on|true       enable (default: disabled)
-//   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 50)
+//   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 500)
 //   DARKS_JVM_LLVM_JIT_VERBOSE=1       log compiled/fallback decisions
 namespace darksllvm {
 

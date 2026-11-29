@@ -88,18 +88,24 @@ bool ReadEnabled()
 	return true;
 }
 
+// Default hotness for the tier.  Each compilation costs a few milliseconds
+// (dominated by LLJIT materialising one module per method), so compiling every
+// method that merely runs during startup is what makes a cold start slower.
+// 500 keeps the tier neutral there while still compiling the methods that stay
+// hot; long-running workloads can lower DARKS_JVM_LLVM_JIT_THRESHOLD so the
+// tier kicks in earlier.
 int ReadThreshold()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_THRESHOLD");
 	if (!value || !value[0])
 	{
-		return 50;
+		return 500;
 	}
 	char *end = NULL;
 	long parsed = strtol(value, &end, 10);
 	if (end == value || parsed <= 0)
 	{
-		return 50;
+		return 500;
 	}
 	if (parsed > 1000000)
 	{
@@ -209,10 +215,19 @@ int OpLength(unsigned char op)
 	case ifnull: case ifnonnull:
 	case _goto:
 	case invokespecial: case invokestatic: case invokevirtual:
+	case getfield: case putfield: case getstatic: case putstatic:
+	case ldc_w: case ldc2_w:
+	case checkcast: case instanceof:
 		return 3;
 
 	case invokeinterface:
 		return 5;
+
+	case ldc:
+		return 2;
+
+	case arraylength:
+		return 1;
 
 	default:
 		return -1;
@@ -596,7 +611,7 @@ private:
 			AdjustSp(-2);
 			break;
 		case dup:
-			CopySlots(0, 1);
+			CopySlots(-1, 1);
 			break;
 		case dup2:
 			CopySlots(-2, 2);
@@ -743,7 +758,11 @@ private:
 
 		case invokespecial: case invokestatic: case invokevirtual:
 		case invokeinterface:
-			EmitInvoke(d);
+		case getfield: case putfield: case getstatic: case putstatic:
+		case ldc: case ldc_w: case ldc2_w:
+		case checkcast: case instanceof:
+		case arraylength:
+			EmitStep(d);
 			return;
 
 		case ireturn:
@@ -760,13 +779,17 @@ private:
 		out += "br label %" + BcLabel(d.next) + "\n";
 	}
 
-	void EmitInvoke(const Decoded &d)
+	void EmitStep(const Decoded &d)
 	{
-		// The interpreter runs exactly this one invoke.  It publishes the
-		// frame state, pushes a callee frame (EN_KEEP), catches in-frame
-		// (pc moves to the handler) or unwinds (EN_EXCEPTION).  The body
-		// resumes at the next bytecode only when the pc really advanced
-		// there; everything else hands the frame back to the interpreter.
+		// Instructions whose meaning depends on runtime resolution, class
+		// initialisation, GC barriers or exception dispatch (invokes, field and
+		// constant access, casts, arraylength) are not translated: the
+		// interpreter runs exactly this one instruction.  It publishes the
+		// frame state, catches in-frame (pc moves to the handler), unwinds
+		// (EN_EXCEPTION) or, for a call, pushes the callee frame (EN_KEEP).
+		// The body resumes at the next bytecode only when the pc really
+		// advanced there; everything else hands the frame back to the
+		// interpreter.
 		const std::string sp = LoadSp();
 		const std::string ev = Temp();
 		out += "  " + ev + " = call i32 %step(i8* %frame, i32 " + Int(d.pc) +

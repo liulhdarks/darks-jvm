@@ -1540,9 +1540,10 @@ int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
 int StackFrame::JitStep(int target_pc, int operand_index, int *exit_pc,
                         int *exit_op)
 {
-	// Executes exactly one instruction (the invoke at target_pc) through the
-	// interpreter's ordinary handler, which keeps virtual dispatch, native
-	// callees, synchronization and exception-table unwinding unchanged.
+	// Executes exactly one instruction (the invoke, field/constant access or
+	// cast at target_pc) through the interpreter's ordinary handler, which
+	// keeps virtual dispatch, native callees, synchronization, class
+	// initialization and exception-table unwinding unchanged.
 	pc = target_pc;
 	if (op_stack)
 	{
