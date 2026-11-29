@@ -134,6 +134,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitIntOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitCallOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitArrayOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
@@ -508,7 +509,7 @@ if(JAVAC)
             add_test(NAME llvm_jit_on
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                         "-DARGS=-cp;${CLASSES_DIR};JitIntOps" -DEXPECT_RC=0
-                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=intops\ a=7056\ b=1877074044\ c=935750\ d=2549"
                         "-DEXPECT_TEXT2=intops:\ ok"
                         "-DEXPECT_TEXT3=compiled JitIntOps.trunc" -P "${CHECK}")
@@ -516,7 +517,7 @@ if(JAVAC)
             add_test(NAME llvm_jit_workload
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                         "-DARGS=-cp;${CLASSES_DIR};JitWorkload" -DEXPECT_RC=0
-                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=jit\ mix=693600\ inst=1340433\ field=19900\ long=360309481165620\ double=26329073\ arr=1240\ rec=3628800\ div=-1\ choose=12"
                         "-DEXPECT_TEXT2=jit\ workload:\ ok"
                         "-DEXPECT_TEXT3=compiled JitWorkload.mix" -P "${CHECK}")
@@ -534,7 +535,7 @@ if(JAVAC)
             add_test(NAME llvm_jit_calls_on
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                         "-DARGS=-cp;${CLASSES_DIR};JitCallOps" -DEXPECT_RC=0
-                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=calls\ loop=167772105\ d=22\ e=36\ f=42\ g=3628800\ h=5\ i=-7"
                         "-DEXPECT_TEXT2=calls:\ ok"
                         "-DEXPECT_TEXT3=compiled JitCallOps.sumLoop"
@@ -556,13 +557,35 @@ if(JAVAC)
             add_test(NAME llvm_jit_fields_on
                 COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                         "-DARGS=-cp;${CLASSES_DIR};JitFieldOps" -DEXPECT_RC=0
-                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=fields\ s=8,9,9\ f=10\ rv=10\ len=7\ const=9\ big=100007\ cast=5,-1\ inst=3,-2\ npe=-3"
                         "-DEXPECT_TEXT2=fields:\ ok"
                         "-DEXPECT_TEXT3=compiled JitFieldOps.statics"
                         "-DEXPECT_TEXT4=compiled JitFieldOps.fields"
                         "-DEXPECT_TEXT5=compiled JitFieldOps.count"
                         "-DEXPECT_TEXT6=compiled JitFieldOps.guardNull" -P "${CHECK}")
+
+            # Array path: element loads/stores and array allocation are
+            # delegated one instruction at a time, so bounds and null failures
+            # are caught by the caller's table and multianewarray keeps the
+            # interpreter's dimension order.
+            add_test(NAME llvm_jit_arrays_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitArrayOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=array\ i=45\ l=10000000000\ b=10\ s=300\ c=294\ z=2\ d=3.0\ f=4.5\ o=xyz3\ t=311\ pick=10\ bad=-1\ nul=-2\ fresh=NEW"
+                        "-DEXPECT_TEXT2=array:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_arrays_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitArrayOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=array\ i=45\ l=10000000000\ b=10\ s=300\ c=294\ z=2\ d=3.0\ f=4.5\ o=xyz3\ t=311\ pick=10\ bad=-1\ nul=-2\ fresh=NEW"
+                        "-DEXPECT_TEXT2=array:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitArrayOps.ints"
+                        "-DEXPECT_TEXT4=compiled JitArrayOps.bytes"
+                        "-DEXPECT_TEXT5=compiled JitArrayOps.twoD"
+                        "-DEXPECT_TEXT6=compiled JitArrayOps.bounds" -P "${CHECK}")
         endif()
 
         # module-info.class (CONSTANT_Module / CONSTANT_Package) must parse,

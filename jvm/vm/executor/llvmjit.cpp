@@ -88,28 +88,49 @@ bool ReadEnabled()
 	return true;
 }
 
-// Default hotness for the tier.  Each compilation costs a few milliseconds
-// (dominated by LLJIT materialising one module per method), so compiling every
-// method that merely runs during startup is what makes a cold start slower.
-// 500 keeps the tier neutral there while still compiling the methods that stay
-// hot; long-running workloads can lower DARKS_JVM_LLVM_JIT_THRESHOLD so the
-// tier kicks in earlier.
 int ReadThreshold()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_THRESHOLD");
 	if (!value || !value[0])
 	{
-		return 500;
+		return 50;
 	}
 	char *end = NULL;
 	long parsed = strtol(value, &end, 10);
 	if (end == value || parsed <= 0)
 	{
-		return 500;
+		return 50;
 	}
 	if (parsed > 1000000)
 	{
 		parsed = 1000000;
+	}
+	return static_cast<int>(parsed);
+}
+
+// A compilation costs a few milliseconds and buys roughly nothing for a method
+// that has only run a handful of bytecodes.  The hit threshold alone cannot
+// express that: 50 hits of a 10-byte getter is 500 interpreted instructions,
+// far less than one compilation.  So the tier also requires a minimum amount of
+// interpreted work, hits times code length, before it compiles.  DARKS_JVM_
+// LLVM_JIT_MIN_WORK=0 disables the floor (the tests use it to keep the tier
+// eager at DARKS_JVM_LLVM_JIT_THRESHOLD=1).
+int ReadMinWork()
+{
+	const char *value = getenv("DARKS_JVM_LLVM_JIT_MIN_WORK");
+	if (!value || !value[0])
+	{
+		return 20000;
+	}
+	char *end = NULL;
+	long parsed = strtol(value, &end, 10);
+	if (end == value || parsed < 0)
+	{
+		return 20000;
+	}
+	if (parsed > 100000000)
+	{
+		parsed = 100000000;
 	}
 	return static_cast<int>(parsed);
 }
@@ -206,6 +227,9 @@ int OpLength(unsigned char op)
 	case astore_0: case astore_1: case astore_2: case astore_3:
 		return 1;
 
+	case newarray:
+		return 2;
+
 	case sipush:
 	case iinc:
 	case ifeq: case ifne: case iflt: case ifge: case ifgt: case ifle:
@@ -218,7 +242,11 @@ int OpLength(unsigned char op)
 	case getfield: case putfield: case getstatic: case putstatic:
 	case ldc_w: case ldc2_w:
 	case checkcast: case instanceof:
+	case _new: case anewarray:
 		return 3;
+
+	case multianewarray:
+		return 4;
 
 	case invokeinterface:
 		return 5;
@@ -227,6 +255,10 @@ int OpLength(unsigned char op)
 		return 2;
 
 	case arraylength:
+	case iaload: case laload: case faload: case daload:
+	case aaload: case baload: case caload: case saload:
+	case iastore: case lastore: case fastore: case dastore:
+	case aastore: case bastore: case castore: case sastore:
 		return 1;
 
 	default:
@@ -762,6 +794,11 @@ private:
 		case ldc: case ldc_w: case ldc2_w:
 		case checkcast: case instanceof:
 		case arraylength:
+		case iaload: case laload: case faload: case daload:
+		case aaload: case baload: case caload: case saload:
+		case iastore: case lastore: case fastore: case dastore:
+		case aastore: case bastore: case castore: case sastore:
+		case _new: case newarray: case anewarray: case multianewarray:
 			EmitStep(d);
 			return;
 
@@ -1006,8 +1043,16 @@ const Program *Acquire(lpMethod method)
 		return NULL;
 	}
 	static const int threshold = ReadThreshold();
-	if (method->llvm_hit_count.fetch_add(1, std::memory_order_relaxed) + 1 <
-	    threshold)
+	static const int min_work = ReadMinWork();
+	const unsigned int hits =
+		method->llvm_hit_count.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (static_cast<int>(hits) < threshold)
+	{
+		return NULL;
+	}
+	if (min_work > 0 &&
+	    static_cast<long long>(hits) * method->code_attr->code_length <
+	    static_cast<long long>(min_work))
 	{
 		return NULL;
 	}

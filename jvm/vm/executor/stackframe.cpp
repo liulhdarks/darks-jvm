@@ -5804,7 +5804,10 @@ bool StackFrame::ExecuteNewMultiArray(U2 index, int count)
 	Slot slot;
 	for (int i = 0; i < count; i++)
 	{
-		op_stack->top(i, slot);
+		// The operand stack holds the dimensions outermost first, so the
+		// deepest slot is dimension 0; CreateArrayDimension walks nums in
+		// that order.
+		op_stack->top(count - 1 - i, slot);
 		nums[i] = slot.iValue;
 	}
 	for (int i = 0; i < count; i++)

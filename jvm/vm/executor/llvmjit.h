@@ -20,7 +20,9 @@
 //
 // Configuration (read once per process):
 //   DARKS_JVM_LLVM_JIT=1|on|true       enable (default: disabled)
-//   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 500)
+//   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 50)
+//   DARKS_JVM_LLVM_JIT_MIN_WORK=N      interpreted bytecodes before compiling
+//                                      (default 20000, 0 disables the floor)
 //   DARKS_JVM_LLVM_JIT_VERBOSE=1       log compiled/fallback decisions
 namespace darksllvm {
 
