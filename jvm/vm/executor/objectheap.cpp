@@ -17,11 +17,15 @@
 #include "vm/executor/gc/gcbarrier.h"
 #include "javaexception.h"
 
+#include <algorithm>
 #include <string>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -34,6 +38,12 @@ namespace {
 bool GcStatsEnabled()
 {
 	static const bool enabled = getenv("DARKS_GCSTATS") != NULL;
+	return enabled;
+}
+
+bool HeapHistoEnabled()
+{
+	static const bool enabled = getenv("DARKS_HEAPHISTO") != NULL;
 	return enabled;
 }
 
@@ -2400,6 +2410,62 @@ void ObjectHeap::CmsFinishSweepLocked()
 		        live_objects, threshold, ref_index.size(),
 		        ref_index.capacity(), ref_index_shrinks);
 	}
+	DumpHeapHistogram();
+}
+
+void ObjectHeap::DumpHeapHistogram()
+{
+	if (!HeapHistoEnabled())
+	{
+		return;
+	}
+	// Same footprint ObjectBytes() charges: header, value boxes, array body.
+	struct Entry
+	{
+		size_t count;
+		size_t bytes;
+	};
+	std::unordered_map<lpClass, Entry> by_class;
+	size_t live = 0;
+	size_t bytes = 0;
+	for (size_t i = 1; i < objs.size(); i++)
+	{
+		lpObject obj = objs[i];
+		if (!obj)
+		{
+			continue;
+		}
+		size_t obj_bytes = sizeof(JObject) +
+		                   obj->owned_values.size() * FieldEntryBytes();
+		if (obj->array_var && obj->array_length > 0)
+		{
+			obj_bytes += static_cast<size_t>(obj->array_length) *
+			             ElementBytes(obj->array_data_type);
+		}
+		Entry &entry = by_class[obj->obj_class];
+		entry.count++;
+		entry.bytes += obj_bytes;
+		live++;
+		bytes += obj_bytes;
+	}
+	std::vector<std::pair<lpClass, Entry>> rows(by_class.begin(),
+	                                            by_class.end());
+	std::sort(rows.begin(), rows.end(),
+	          [](const std::pair<lpClass, Entry> &a,
+	             const std::pair<lpClass, Entry> &b) {
+		          return a.second.bytes > b.second.bytes;
+	          });
+	fprintf(stderr, "[heaphisto] run=%d slots=%zu live=%zu classes=%zu "
+	        "bytes=%zu", gc_runs, objs.size(), live, rows.size(), bytes);
+	for (size_t i = 0; i < rows.size() && i < 12; i++)
+	{
+		lpClass clazz = rows[i].first;
+		const char *name = (clazz && clazz->thisClass)
+		                       ? clazz->thisClass->GetName() : NULL;
+		fprintf(stderr, " %s:%zu/%zu", name ? name : "?",
+		        rows[i].second.count, rows[i].second.bytes);
+	}
+	fprintf(stderr, "\n");
 }
 
 bool ObjectHeap::Register(lpObject obj, LPOBJECT_REF &object_ref)

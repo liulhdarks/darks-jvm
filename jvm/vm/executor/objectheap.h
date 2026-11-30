@@ -662,6 +662,10 @@ private:
 	// Ends the deferred sweep: publishes the exact live size, adapts the
 	// threshold and prints the per-cycle statistics.  Holds VMLock.
 	void CmsFinishSweepLocked();
+	// Prints the live objects per class after a sweep (DARKS_HEAPHISTO).
+	// Diagnostic only: walks the whole slot table, so it stays off unless the
+	// environment asks for it.
+	void DumpHeapHistogram();
 	// Records the thread that is about to run the background trace.
 	void CmsSetMarkerThread();
 	// Aborts the open cycle; the final mark turns it into a full STW pass.
