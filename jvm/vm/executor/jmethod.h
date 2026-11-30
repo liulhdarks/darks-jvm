@@ -54,6 +54,13 @@ public:
 	std::atomic<int> inline_kind;
 	std::atomic<int> inline_cp;
 
+	// Coroutine-blocking primitive, classified on the first call so that
+	// the invoke path does not compare the declaring class and method
+	// names on every invocation: -1 = not yet classified, 0 = ordinary
+	// method, 1 = Thread.sleep0, 2 = Thread.yield0, 3 = Thread.join0,
+	// 4 = Object.wait, 5 = Object.notify, 6 = Object.notifyAll.
+	std::atomic<int> entry_kind;
+
 	// Native binding: set by RegisterNatives, or memoised on first dlsym
 	// resolution.  A NULL binding means "resolve on next call".
 	std::atomic<void *> registered_native;
@@ -78,11 +85,14 @@ public:
 
 	bool isSpecial()
 	{
-		if (strcmp(methodName->GetName(), "<init>") == 0)
-		{
-			return true;
-		}
-		return false;
+		// "<init>" is the only special name, and this test sits on the
+		// invoke path of every interpreted call site.  Compare in place
+		// instead of going through libc strcmp; the name is a
+		// NUL-terminated Utf8Constant.
+		const char *name = methodName ? methodName->GetName() : NULL;
+		return name && name[0] == '<' && name[1] == 'i' && name[2] == 'n' &&
+		       name[3] == 'i' && name[4] == 't' && name[5] == '>' &&
+		       name[6] == '\0';
 	}
 
 	bool isFinal()

@@ -4070,8 +4070,8 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	// Annotation instances materialised from RuntimeVisibleAnnotations store
 	// their element values under "ann:<name>".  Element methods are abstract
 	// (no bytecode), so answer the call from the stored value.
-	if (type != STATIC_METHOD && !method->isSpecial() && method->methodName &&
-	    !method->code_attr)
+	if (type != STATIC_METHOD && !method->code_attr && method->methodName &&
+	    !method->isSpecial())
 	{
 		const int ann_arg_slots = desc->arg_slots;
 		Slot ann_recv;
@@ -4114,13 +4114,54 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	// ---- coroutine-blocking primitives --------------------------------
 	// Thread.sleep/yield/join and Object.wait/notify are native API entry
 	// points.  They are handled here (before libffi dispatch) so that the
-	// coroutine is suspended instead of occupying an OS thread.
+	// coroutine is suspended instead of occupying an OS thread.  The
+	// classification is memoised on the Method: this code runs for every
+	// interpreted call, and rescanning the declaring class and method names
+	// each time showed up as libc strcmp on the profile.
 	{
-		const char *decl = (clazz && clazz->thisClass && clazz->thisClass->GetName())
-			? clazz->thisClass->GetName() : "";
-		const char *mn = method->methodName ? method->methodName->GetName() : "";
-		if (strcmp(decl, "java/lang/Thread") == 0 && method->isStatic() &&
-		    strcmp(mn, "sleep0") == 0)
+		int entry_kind = method->entry_kind.load(std::memory_order_relaxed);
+		if (entry_kind < 0)
+		{
+			// clazz is the resolved method's declaring class (set right
+			// after resolution and by the dispatch cache), so the cached
+			// kind is a property of the Method alone.
+			const char *decl = (clazz && clazz->thisClass && clazz->thisClass->GetName())
+				? clazz->thisClass->GetName() : "";
+			const char *mn = method->methodName ? method->methodName->GetName() : "";
+			entry_kind = 0;
+			if (strcmp(decl, "java/lang/Thread") == 0)
+			{
+				if (method->isStatic() && strcmp(mn, "sleep0") == 0)
+				{
+					entry_kind = 1;
+				}
+				else if (method->isStatic() && strcmp(mn, "yield0") == 0)
+				{
+					entry_kind = 2;
+				}
+				else if (!method->isStatic() && strcmp(mn, "join0") == 0)
+				{
+					entry_kind = 3;
+				}
+			}
+			else if (!method->isStatic() && strcmp(decl, "java/lang/Object") == 0)
+			{
+				if (strcmp(mn, "wait") == 0)
+				{
+					entry_kind = 4;
+				}
+				else if (strcmp(mn, "notify") == 0)
+				{
+					entry_kind = 5;
+				}
+				else if (strcmp(mn, "notifyAll") == 0)
+				{
+					entry_kind = 6;
+				}
+			}
+			method->entry_kind.store(entry_kind, std::memory_order_release);
+		}
+		if (entry_kind == 1)
 		{
 			LONG64 millis = popLong();
 			bool suspended = Scheduler::Instance().SleepCurrent(thread_stack, millis);
@@ -4134,8 +4175,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			}
 			return true;
 		}
-		if (strcmp(decl, "java/lang/Thread") == 0 && method->isStatic() &&
-		    strcmp(mn, "yield0") == 0)
+		if (entry_kind == 2)
 		{
 			if (Scheduler::Instance().YieldCurrent(thread_stack))
 			{
@@ -4143,8 +4183,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			}
 			return true;
 		}
-		if (strcmp(decl, "java/lang/Thread") == 0 && !method->isStatic() &&
-		    strcmp(mn, "join0") == 0)
+		if (entry_kind == 3)
 		{
 			LONG64 millis = popLong();
 			Slot recv;
@@ -4160,8 +4199,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			}
 			return true;
 		}
-		if (strcmp(decl, "java/lang/Object") == 0 && !method->isStatic() &&
-		    strcmp(mn, "wait") == 0)
+		if (entry_kind == 4)
 		{
 			// wait(), wait(long) and wait(long,int) differ in the number of
 			// argument slots.  The old code popped a single long for every
@@ -4198,13 +4236,12 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			}
 			return true;
 		}
-		if (strcmp(decl, "java/lang/Object") == 0 && !method->isStatic() &&
-		    (strcmp(mn, "notify") == 0 || strcmp(mn, "notifyAll") == 0))
+		if (entry_kind == 5 || entry_kind == 6)
 		{
 			Slot recv;
 			op_stack->pop(recv);
 			Scheduler::Instance().NotifyCurrent(thread_stack, recv.heapPtr,
-				strcmp(mn, "notifyAll") == 0);
+				entry_kind == 6);
 			if (VMContext::pending_exception)
 			{
 				return ExceptionEvent();
@@ -4214,9 +4251,9 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	}
 
 	if (type != SPECIAL_METHOD
-		&& !method->isSpecial()
 		&& !method->isStatic()
-		&& !method->isFinal())
+		&& !method->isFinal()
+		&& !method->isSpecial())
 	{
 		Slot slot_this;
 		// long/double arguments occupy two stack slots; the receiver sits

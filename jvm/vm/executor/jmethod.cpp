@@ -23,6 +23,7 @@ Method::Method()
 	llvm_program.store(NULL);
 	inline_kind.store(0);
 	inline_cp.store(0);
+	entry_kind.store(-1);
 	registered_native.store(NULL);
 	native_binding.store(NULL);
 	descriptor.store(NULL);
