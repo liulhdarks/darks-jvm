@@ -2,6 +2,7 @@
 #include "llvmjit.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -113,25 +114,29 @@ int ReadThreshold()
 	return static_cast<int>(parsed);
 }
 
-// A compilation costs a few milliseconds and buys roughly nothing for a method
-// that has only run a handful of bytecodes.  The hit threshold alone cannot
-// express that: 50 hits of a 10-byte getter is 500 interpreted instructions,
-// far less than one compilation.  So the tier also requires a minimum amount of
-// interpreted work, hits times code length, before it compiles.  DARKS_JVM_
-// LLVM_JIT_MIN_WORK=0 disables the floor (the tests use it to keep the tier
-// eager at DARKS_JVM_LLVM_JIT_THRESHOLD=1).
+// A compilation measures ~9 ms on a cold petclinic start (logs/r6-jit-cost.md),
+// so a method that has only run a handful of bytecodes is a net loss to compile.
+// The hit threshold alone cannot express that: 50 hits of a 10-byte getter is
+// 500 interpreted instructions, far less than one compilation.  The floor is
+// therefore expressed in interpreted work, hits times code length, and set so
+// that a method has to have burned about one compilation's worth of
+// interpreted time before the tier commits: 500000 bytecodes is roughly 15 ms
+// at ~30 ns per dispatch.  With it, a cold start compiles 603 methods instead
+// of 2347 and reaches READY 10.6% sooner, while the steady mix gains 2.8%
+// (logs/r6-jit-cost.md).  DARKS_JVM_LLVM_JIT_MIN_WORK=0 disables the floor (the
+// tests use it to keep the tier eager at DARKS_JVM_LLVM_JIT_THRESHOLD=1).
 int ReadMinWork()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_MIN_WORK");
 	if (!value || !value[0])
 	{
-		return 20000;
+		return 500000;
 	}
 	char *end = NULL;
 	long parsed = strtol(value, &end, 10);
 	if (end == value || parsed < 0)
 	{
-		return 20000;
+		return 500000;
 	}
 	if (parsed > 100000000)
 	{
@@ -172,6 +177,22 @@ bool Verbose()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_VERBOSE");
 	return value && value[0] && strcmp(value, "0") != 0;
+}
+
+// One line per compilation with the wall time of each stage and the method's
+// bytecode length, so the cost of the tier can be attributed per method
+// without a sampling profiler:
+//   [llvmjit-prof] total build parse opt code code_len name
+bool ProfEnabled()
+{
+	const char *value = getenv("DARKS_JVM_LLVM_JIT_PROF");
+	return value && value[0] && strcmp(value, "0") != 0;
+}
+
+long long NsSince(std::chrono::steady_clock::time_point start)
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now() - start).count();
 }
 
 llvm::orc::LLJIT *GetJit(std::string &error)
@@ -1585,17 +1606,52 @@ bool BuildIr(lpMethod method, const std::string &fn, std::string &ir,
 	return true;
 }
 
-bool CompileAndPublish(lpMethod method, Program *program, std::string &why)
+bool CompileAndPublish(lpMethod method, Program *program, std::string &why,
+                       unsigned int hits)
 {
 	static std::atomic<int> next_id(0);
 	char fn[64];
 	snprintf(fn, sizeof(fn), "darks_jit_body_%d", next_id.fetch_add(1));
+
+	const bool prof = ProfEnabled();
+	const std::chrono::steady_clock::time_point started =
+		std::chrono::steady_clock::now();
+	long long ns_build = 0;
+	long long ns_parse = 0;
+	long long ns_opt = 0;
+	long long ns_code = 0;
+	const int code_len = (method && method->code_attr)
+		? static_cast<int>(method->code_attr->code_length) : 0;
+	struct ProfLine
+	{
+		bool on;
+		bool ok;
+		lpMethod method;
+		int code_len;
+		long long build, parse, opt, code;
+		unsigned int hits;
+		const std::chrono::steady_clock::time_point &start;
+		~ProfLine()
+		{
+			if (!on)
+			{
+				return;
+			}
+			long long total = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now() - start).count();
+			fprintf(stderr, "[llvmjit-prof] %lld %lld %lld %lld %lld %d %d %u %s\n",
+				total, build, parse, opt, code, code_len, ok ? 1 : 0, hits,
+				MethodName(method).c_str());
+		}
+	} prof_line = { prof, false, method, code_len, 0, 0, 0, 0, hits, started };
 
 	std::string ir;
 	if (!BuildIr(method, fn, ir, why))
 	{
 		return false;
 	}
+	ns_build = NsSince(started);
+	prof_line.build = ns_build;
 
 	// Codegen through the one shared LLJIT is serialised.  Once callers become
 	// eligible a cold start compiles many methods from several carrier threads
@@ -1635,6 +1691,8 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why)
 		why = "verifier: " + verifier_error;
 		return false;
 	}
+	ns_parse = NsSince(started) - ns_build;
+	prof_line.parse = ns_parse;
 
 	llvm::LoopAnalysisManager loop_am;
 	llvm::FunctionAnalysisManager function_am;
@@ -1649,6 +1707,8 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why)
 	llvm::ModulePassManager pipeline =
 		pass_builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
 	pipeline.run(*module, module_am);
+	ns_opt = NsSince(started) - ns_build - ns_parse;
+	prof_line.opt = ns_opt;
 
 	llvm::orc::ThreadSafeModule tsm(std::move(module), std::move(context));
 	if (llvm::Error err = jit->addIRModule(std::move(tsm)))
@@ -1663,7 +1723,10 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why)
 		why = llvm::toString(symbol.takeError());
 		return false;
 	}
+	ns_code = NsSince(started) - ns_build - ns_parse - ns_opt;
+	prof_line.code = ns_code;
 	program->entry = reinterpret_cast<Entry>(symbol->getValue());
+	prof_line.ok = program->entry != NULL;
 	return program->entry != NULL;
 }
 
@@ -1719,7 +1782,7 @@ const Program *Acquire(lpMethod method)
 	Program *program = new Program();
 	program->entry = NULL;
 	std::string why;
-	if (!CompileAndPublish(method, program, why))
+	if (!CompileAndPublish(method, program, why, hits))
 	{
 		delete program;
 		method->llvm_state.store(3, std::memory_order_release);
