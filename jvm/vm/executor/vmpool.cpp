@@ -8,7 +8,7 @@
 namespace
 {
 const size_t kHeaderSize = 16;
-const int kClassCount = 16;   // 16, 32, ... 256 bytes
+const int kClassCount = 32;   // 16, 32, ... 512 bytes
 const int kCacheLimit = 1024; // blocks per class per thread
 
 // Zero-initialised, trivially destructible state: every access compiles to a

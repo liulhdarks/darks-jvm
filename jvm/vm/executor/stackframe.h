@@ -50,6 +50,13 @@ private:
 public:
 	lpOperStack op_stack;
 	lpLocalVarTable local_var_table;
+	// One pool block holding this frame object, its operand stack and local
+	// table and both slot arrays (see AllocStackFrame).  NULL when the slot
+	// counts did not fit a pool class and the parts were allocated on their
+	// own, which is what the destructor checks.
+	void *frame_block;
+	Slot *block_op_slots;
+	Slot *block_lv_slots;
 	JNIEnv *jni_env;
 	// Monitors held by this frame (object monitors and class monitors).  They
 	// are released when the frame is popped, which also covers exception

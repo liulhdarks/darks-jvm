@@ -441,6 +441,9 @@ StackFrame::StackFrame()
 	inited = false;
 	op_stack = NULL;
 	local_var_table = NULL;
+	frame_block = NULL;
+	block_op_slots = NULL;
+	block_lv_slots = NULL;
 	clazz = NULL;
 	method = NULL;
 	codes = NULL;
@@ -465,6 +468,9 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 	inited = false;
 	op_stack = NULL;
 	local_var_table = NULL;
+	frame_block = NULL;
+	block_op_slots = NULL;
+	block_lv_slots = NULL;
 	codes = NULL;
 	prev_frame = NULL;
 	jni_env = NULL;
@@ -481,6 +487,24 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 
 StackFrame::~StackFrame()
 {
+	if (frame_block)
+	{
+		// The operand stack, the local table and their slots all live in the
+		// block; only the objects need destructing here.  The block itself is
+		// released by FreeStackFrame after this destructor, because it also
+		// holds the frame object and the member destructors still run.
+		if (op_stack)
+		{
+			op_stack->~OperStack();
+			op_stack = NULL;
+		}
+		if (local_var_table)
+		{
+			local_var_table->~LocalVarTable();
+			local_var_table = NULL;
+		}
+		return;
+	}
 	if (op_stack)
 	{
 		op_stack->~OperStack();
@@ -512,19 +536,40 @@ void StackFrame::init(lpVariant vars, int count)
 	code_length = method->code_attr->code_length;
 	int max_local = method->code_attr->max_local;
 	int max_stack = method->code_attr->max_stack;
+	const int op_slots = max_stack > 0 ? max_stack : 1;
+	const int lv_slots = max_local > 0 ? max_local : 1;
 	// Frames take these two objects and their slot arrays from the
 	// size-class pool, which is where the per-call malloc traffic came from.
-	void *op_mem = VmPoolAlloc(sizeof(OperStack));
-	void *lv_mem = VmPoolAlloc(sizeof(LocalVarTable));
-	if (!op_mem || !lv_mem)
+	// AllocStackFrame reserves them inside the frame block when the slot
+	// counts fit a pool class.
+	if (frame_block)
 	{
-		VmPoolFree(op_mem);
-		VmPoolFree(lv_mem);
-		throw new VMExecutorException("Frame storage is unavailable.");
+		// Both slot arrays are contiguous, so one clear covers them; the
+		// root scan reads the whole capacity, so a reused block must be
+		// clean.
+		memset(block_op_slots, 0,
+		       sizeof(Slot) * static_cast<size_t>(op_slots + lv_slots));
+		char *base = static_cast<char *>(frame_block);
+		op_stack = new (base + sizeof(StackFrame))
+			OperStack(max_stack, block_op_slots);
+		op_stack->debug_method = method->fullName ? method->fullName : "?";
+		local_var_table = new (base + sizeof(StackFrame) + sizeof(OperStack))
+			LocalVarTable(max_local, block_lv_slots);
 	}
-	op_stack = new (op_mem) OperStack(max_stack);
-	op_stack->debug_method = method->fullName ? method->fullName : "?";
-	local_var_table = new (lv_mem) LocalVarTable(max_local);
+	else
+	{
+		void *op_mem = VmPoolAlloc(sizeof(OperStack));
+		void *lv_mem = VmPoolAlloc(sizeof(LocalVarTable));
+		if (!op_mem || !lv_mem)
+		{
+			VmPoolFree(op_mem);
+			VmPoolFree(lv_mem);
+			throw new VMExecutorException("Frame storage is unavailable.");
+		}
+		op_stack = new (op_mem) OperStack(max_stack);
+		op_stack->debug_method = method->fullName ? method->fullName : "?";
+		local_var_table = new (lv_mem) LocalVarTable(max_local);
+	}
 	for (int i = 0; i < count; i++)
 	{
 		local_var_table->set(i, vars[i]);
@@ -5731,34 +5776,36 @@ bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_d
 	// Arguments are reversed through a temporary LIFO.  Keeping that LIFO in
 	// a pool block cost two pool operations for every call, including calls
 	// with no arguments; the usual argument lists fit in a stack buffer.
-	class TempSlots
+	// Slot has a user-provided constructor, so a Slot array would clear 256
+	// bytes per call; the transfer only moves 8-byte values.
+	struct TempSlots
 	{
-	public:
-		Slot *slots;
+		LONG64 *slots;
 		int index;
-		TempSlots(Slot *s) : slots(s), index(0) {}
-		void push(Slot v) { slots[index++] = v; }
+		TempSlots(LONG64 *s) : slots(s), index(0) {}
+		void push(Slot v) { memcpy(&slots[index++], &v, sizeof(Slot)); }
 		bool pop(Slot &v)
 		{
 			if (index <= 0)
 			{
 				return false;
 			}
-			v = slots[--index];
+			memcpy(&v, &slots[--index], sizeof(Slot));
 			return true;
 		}
 	};
+	static_assert(sizeof(Slot) == sizeof(LONG64), "Slot must be 8 bytes");
 
 	Slot s1, s2;
 	int count = type_desc.size();
 	enum { kInlineArgSlots = 32 };
-	Slot inline_slots[kInlineArgSlots];
+	LONG64 inline_slots[kInlineArgSlots];
 	const int need = count * 2;
-	Slot *arg_slots = inline_slots;
-	Slot *heap_slots = NULL;
+	LONG64 *arg_slots = inline_slots;
+	LONG64 *heap_slots = NULL;
 	if (need > kInlineArgSlots)
 	{
-		heap_slots = new Slot[need];
+		heap_slots = new LONG64[need];
 		arg_slots = heap_slots;
 	}
 	TempSlots tmp_stack(arg_slots);

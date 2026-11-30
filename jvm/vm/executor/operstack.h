@@ -28,6 +28,8 @@ private:
 	int init_size;
 	Slot *slots;
 	bool slots_pooled;
+	// Storage owned by the enclosing frame block (StackFrame::frame_block).
+	bool slots_borrowed;
 	int index;
 
 	DARKS_NOINLINE void Overflow() const;
@@ -44,6 +46,7 @@ public:
 	OperStack(int init_size)
 	{
 		this->init_size = init_size;
+		slots_borrowed = false;
 		size_t bytes = sizeof(Slot) * (init_size > 0 ? init_size : 1);
 		slots = (Slot *)VmPoolAlloc(bytes);
 		slots_pooled = (slots != NULL);
@@ -62,13 +65,26 @@ public:
 		debug_pc = -1;
 	}
 
+	// Slots live in the frame block; StackFrame zeroes them and frees the
+	// block, so this constructor neither allocates nor clears.
+	OperStack(int init_size, Slot *borrowed_slots)
+	{
+		this->init_size = init_size;
+		slots = borrowed_slots;
+		slots_pooled = false;
+		slots_borrowed = true;
+		index = 0;
+		debug_method = NULL;
+		debug_pc = -1;
+	}
+
 	~OperStack()
 	{
 		if (slots_pooled)
 		{
 			VmPoolFree(slots);
 		}
-		else
+		else if (!slots_borrowed)
 		{
 			delete[] slots;
 		}

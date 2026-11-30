@@ -12,11 +12,14 @@ private:
 	int init_size;
 	Slot *slots;
 	bool slots_pooled;
+	// Storage owned by the enclosing frame block (StackFrame::frame_block).
+	bool slots_borrowed;
 
 public:
 	LocalVarTable(int init_size)
 	{
 		this->init_size = init_size;
+		slots_borrowed = false;
 		size_t bytes = sizeof(Slot) * (init_size > 0 ? init_size : 1);
 		slots = (Slot *)VmPoolAlloc(bytes);
 		slots_pooled = (slots != NULL);
@@ -32,13 +35,23 @@ public:
 		}
 	}
 
+	// Slots live in the frame block; StackFrame zeroes them and frees the
+	// block, so this constructor neither allocates nor clears.
+	LocalVarTable(int init_size, Slot *borrowed_slots)
+	{
+		this->init_size = init_size;
+		slots = borrowed_slots;
+		slots_pooled = false;
+		slots_borrowed = true;
+	}
+
 	~LocalVarTable()
 	{
 		if (slots_pooled)
 		{
 			VmPoolFree(slots);
 		}
-		else
+		else if (!slots_borrowed)
 		{
 			delete[] slots;
 		}

@@ -12,17 +12,40 @@
 
 #define LOOP_TRUE 1
 
-// Frames are created and destroyed on every Java call; they and their operand
-// stack/local table come from the size-class pool instead of malloc.
+// Frames are created and destroyed on every Java call; the frame, its operand
+// stack and local table and both slot arrays come out of the size-class pool.
+// Taking them as one block costs a single pool operation per call instead of
+// five, and StackFrame::init slices the block with the same layout.
 static lpStackFrame AllocStackFrame(ThreadStack *thread_stack, lpClass clazz,
                                     lpMethod method, lpClassLoader loader)
 {
-	void *mem = VmPoolAlloc(sizeof(StackFrame));
+	const int op_slots = (method && method->code_attr && method->code_attr->max_stack > 0)
+		? method->code_attr->max_stack : 1;
+	const int lv_slots = (method && method->code_attr && method->code_attr->max_local > 0)
+		? method->code_attr->max_local : 1;
+	const size_t total = sizeof(StackFrame) + sizeof(OperStack) +
+		sizeof(LocalVarTable) +
+		sizeof(Slot) * static_cast<size_t>(op_slots + lv_slots);
+	void *mem = VmPoolAlloc(total);
 	if (!mem)
 	{
-		throw std::bad_alloc();
+		// Slot counts beyond the largest pool class: fall back to the
+		// separate allocations StackFrame::init performs when frame_block
+		// is NULL.
+		void *frame_mem = VmPoolAlloc(sizeof(StackFrame));
+		if (!frame_mem)
+		{
+			throw std::bad_alloc();
+		}
+		return new (frame_mem) StackFrame(thread_stack, clazz, method, loader);
 	}
-	return new (mem) StackFrame(thread_stack, clazz, method, loader);
+	lpStackFrame frame = new (mem) StackFrame(thread_stack, clazz, method, loader);
+	frame->frame_block = mem;
+	frame->block_op_slots = reinterpret_cast<Slot *>(
+		static_cast<char *>(mem) + sizeof(StackFrame) + sizeof(OperStack) +
+		sizeof(LocalVarTable));
+	frame->block_lv_slots = frame->block_op_slots + op_slots;
+	return frame;
 }
 
 static void FreeStackFrame(lpStackFrame frame)
@@ -31,8 +54,11 @@ static void FreeStackFrame(lpStackFrame frame)
 	{
 		return;
 	}
+	// The block holds the frame object and the contained objects, so it is
+	// released only after the destructor (and the member destructors) ran.
+	void *block = frame->frame_block;
 	frame->~StackFrame();
-	VmPoolFree(frame);
+	VmPoolFree(block ? block : frame);
 }
 
 ThreadStack::~ThreadStack()
