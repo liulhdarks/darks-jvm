@@ -861,6 +861,16 @@ public class Arrays
             return new Itr();
         }
 
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.listEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.listHash(this);
+        }
+
         public String toString()
         {
             StringBuilder sb = new StringBuilder("[");

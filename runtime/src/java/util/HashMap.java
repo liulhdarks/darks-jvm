@@ -512,6 +512,16 @@ public class HashMap<K, V> implements Map<K, V>, Cloneable
         }
     }
 
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.mapEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.mapHash(this);
+    }
+
     public Object clone()
     {
         HashMap<K, V> copy = new HashMap<K, V>(count > 0 ? count * 2 : 16);

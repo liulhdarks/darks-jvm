@@ -228,6 +228,16 @@ public class ArrayList<E> implements List<E>
         return ListIterators.create(this, index, true);
     }
 
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.listEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.listHash(this);
+    }
+
     public String toString()
     {
         StringBuilder sb = new StringBuilder("[");

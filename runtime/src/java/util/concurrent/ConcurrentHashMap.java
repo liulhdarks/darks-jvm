@@ -1,6 +1,7 @@
 package java.util.concurrent;
 
 import java.util.Collection;
+import java.util.CollectionSupport;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -477,6 +478,16 @@ public class ConcurrentHashMap<K, V> implements ConcurrentMap<K, V>
         {
             return (key == null ? 0 : key.hashCode()) ^ (value == null ? 0 : value.hashCode());
         }
+    }
+
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.mapEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.mapHash(this);
     }
 
     public String toString()

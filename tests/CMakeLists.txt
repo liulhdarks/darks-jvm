@@ -141,6 +141,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitMonitorOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsContract.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/BitSetTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/ProtectionDomainTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/RuntimeCompat.java"
@@ -195,6 +196,8 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkReflectArrayTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkGcReferenceTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkReflectionEqualityTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkParameterAnnotationTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/PushbackInputStreamTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JdkBitSetTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/M3CompatTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/M3ConcurrencyTest.java"
@@ -483,6 +486,14 @@ if(JAVAC)
             COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                     "-DARGS=-cp;${CLASSES_DIR};CollectionsCompat" -DEXPECT_RC=0
                     "-DEXPECT_TEXT=collections-compat:\ ok" -P "${CHECK}")
+
+        # Content equality across the whole List/Map/Set family: every pair of
+        # implementations holding equal contents must agree in both directions
+        # and hash the same, including the Collections wrappers and views.
+        add_test(NAME collections_contract
+            COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                    "-DARGS=-cp;${CLASSES_DIR};CollectionsContract" -DEXPECT_RC=0
+                    "-DEXPECT_TEXT=collections:\ ok" -P "${CHECK}")
 
         add_test(NAME bitset
             COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
@@ -1215,6 +1226,18 @@ if(JAVAC)
                 "-DARGS=-cp;${CLASSES_DIR};JdkReflectionEqualityTest" -DEXPECT_RC=0
                 "-DEXPECT_TEXT=reflection-equality\ checks=[0-9]+\ failures=0"
                 "-DEXPECT_TEXT2=reflection\ equality:\ ok" -P "${CHECK}")
+
+    add_test(NAME jdk_parameter_annotations
+        COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                "-DARGS=-cp;${CLASSES_DIR};JdkParameterAnnotationTest" -DEXPECT_RC=0
+                "-DEXPECT_TEXT=parameter-annotations\ checks=[0-9]+\ failures=0"
+                "-DEXPECT_TEXT2=parameter\ annotations:\ ok" -P "${CHECK}")
+
+    add_test(NAME pushback_input_stream
+        COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                "-DARGS=-cp;${CLASSES_DIR};PushbackInputStreamTest" -DEXPECT_RC=0
+                "-DEXPECT_TEXT=pushback\ checks=[0-9]+\ failures=0"
+                "-DEXPECT_TEXT2=pushback:\ ok" -P "${CHECK}")
 
     add_test(NAME jdk_bitset
         COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}

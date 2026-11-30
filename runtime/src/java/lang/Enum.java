@@ -8,7 +8,7 @@ package java.lang;
  * helpers.  This class only provides the common state (name/ordinal) and the
  * reflective valueOf(Class, String) hook used by the generated code.
  */
-public abstract class Enum<E extends Enum<E>>
+public abstract class Enum<E extends Enum<E>> implements Comparable<E>
 {
     private final String name;
     private final int ordinal;

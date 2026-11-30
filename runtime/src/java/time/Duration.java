@@ -111,6 +111,17 @@ public final class Duration implements Comparable<Duration>
         return create(sec, (long)end.getNano() - (long)start.getNano());
     }
 
+    public static Duration between(java.time.temporal.Temporal startInclusive,
+                                   java.time.temporal.Temporal endExclusive)
+    {
+        if (startInclusive == null || endExclusive == null)
+        {
+            throw new NullPointerException("temporal");
+        }
+        return between(Instant.from((java.time.temporal.TemporalAccessor)startInclusive),
+                       Instant.from((java.time.temporal.TemporalAccessor)endExclusive));
+    }
+
     public long getSeconds()
     {
         return seconds;

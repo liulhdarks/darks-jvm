@@ -288,6 +288,16 @@ public class TreeMap<K, V> implements NavigableMap<K, V>
         }
     }
 
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.mapEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.mapHash(this);
+    }
+
     public String toString()
     {
         StringBuilder sb = new StringBuilder("{");

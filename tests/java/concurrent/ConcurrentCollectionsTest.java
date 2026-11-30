@@ -1,9 +1,13 @@
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -179,7 +183,27 @@ public class ConcurrentCollectionsTest {
         check(list.remove(Integer.valueOf(1000)), "cow remove(Object)");
         check(list.size() == 200, "cow size restored");
 
+        ConcurrentNavigableMap<String, Integer> sorted =
+            new ConcurrentSkipListMap<String, Integer>();
+        sorted.put("b", Integer.valueOf(2));
+        sorted.put("a", Integer.valueOf(1));
+        check(sorted.firstKey().equals("a"), "skip list order");
+        check(sorted.putIfAbsent("a", Integer.valueOf(9)).intValue() == 1,
+              "skip list putIfAbsent existing");
+        check(sorted.replace("a", Integer.valueOf(1), Integer.valueOf(3)),
+              "skip list replace");
+        check(sorted.remove("b", Integer.valueOf(2)), "skip list remove pair");
+        TreeSet<Level> levels = new TreeSet<Level>(
+            Arrays.asList(Level.HIGH, Level.LOW, Level.MID));
+        check(levels.first() == Level.LOW && levels.last() == Level.HIGH,
+              "enum natural order");
+
         System.out.println("concurrent-collections ok checks=" + checks
                 + " map=4000 queue=2000 cow=200");
+    }
+
+    private enum Level
+    {
+        LOW, MID, HIGH
     }
 }

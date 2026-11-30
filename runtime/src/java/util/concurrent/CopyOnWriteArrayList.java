@@ -1,6 +1,7 @@
 package java.util.concurrent;
 
 import java.util.ArrayList;
+import java.util.CollectionSupport;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -443,6 +444,16 @@ public class CopyOnWriteArrayList<E> implements List<E>, Cloneable
         {
             throw new UnsupportedOperationException();
         }
+    }
+
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.listEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.listHash(this);
     }
 
     public Object clone()

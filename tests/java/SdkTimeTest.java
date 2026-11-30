@@ -46,6 +46,10 @@ public class SdkTimeTest
         check("duration-between",
               Duration.between(Instant.ofEpochSecond(100L),
                               Instant.ofEpochSecond(250L, 500L)).toMillis() == 150000L);
+        java.time.temporal.Temporal temporalStart = Instant.ofEpochSecond(100L);
+        java.time.temporal.Temporal temporalEnd = Instant.ofEpochSecond(250L, 500L);
+        check("duration-between-temporal",
+              Duration.between(temporalStart, temporalEnd).toMillis() == 150000L);
         check("duration-negated", Duration.ofSeconds(5).negated().isNegative());
 
         LocalDate leap = LocalDate.of(2024, 2, 29);

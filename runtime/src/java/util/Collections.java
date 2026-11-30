@@ -734,6 +734,16 @@ public class Collections
                 throw new UnsupportedOperationException("unmodifiable list");
             }
         }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.listEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.listHash(this);
+        }
     }
 
     private static final class EmptyIterator<E> implements Iterator<E>
@@ -848,6 +858,16 @@ public class Collections
         public String toString()
         {
             return "[]";
+        }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.listEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.listHash(this);
         }
     }
 
@@ -978,6 +998,16 @@ public class Collections
         {
             return "{}";
         }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.mapEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.mapHash(this);
+        }
     }
 
     private static final class SingletonList<E> implements List<E>
@@ -1106,6 +1136,16 @@ public class Collections
                     throw new UnsupportedOperationException("remove");
                 }
             };
+        }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.listEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.listHash(this);
         }
     }
 
@@ -1258,6 +1298,16 @@ public class Collections
         public Set<Map.Entry<K, V>> entrySet()
         {
             return Collections.singleton((Map.Entry<K, V>)new SingletonEntry(key, value));
+        }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.mapEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.mapHash(this);
         }
     }
 
@@ -1441,6 +1491,16 @@ public class Collections
                 }
             };
         }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.setEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.setHash(this);
+        }
     }
 
     private static final class UnmodifiableMap<K, V> implements Map<K, V>
@@ -1516,6 +1576,16 @@ public class Collections
         {
             return (Set<Map.Entry<K, V>>)(Set<?>)map.entrySet();
         }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.mapEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.mapHash(this);
+        }
     }
 
     private static final class SetFromMap<E> implements Set<E>
@@ -1565,6 +1635,16 @@ public class Collections
         public Iterator<E> iterator()
         {
             return map.keySet().iterator();
+        }
+
+        public boolean equals(Object other)
+        {
+            return CollectionSupport.setEquals(this, other);
+        }
+
+        public int hashCode()
+        {
+            return CollectionSupport.setHash(this);
         }
     }
 }

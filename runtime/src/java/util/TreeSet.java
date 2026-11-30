@@ -276,6 +276,16 @@ public class TreeSet<E> implements NavigableSet<E>, Cloneable
         return tailSet(fromElement, true);
     }
 
+    public boolean equals(Object other)
+    {
+        return CollectionSupport.setEquals(this, other);
+    }
+
+    public int hashCode()
+    {
+        return CollectionSupport.setHash(this);
+    }
+
     public Object clone()
     {
         TreeSet<E> result = new TreeSet<E>(comparator);

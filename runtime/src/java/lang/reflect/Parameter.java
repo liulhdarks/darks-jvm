@@ -71,39 +71,79 @@ public final class Parameter implements AnnotatedElement
             && index == executable.getParameterCount() - 1;
     }
 
+    private Annotation[] declaredAnnotations()
+    {
+        if (executable == null)
+        {
+            return new Annotation[0];
+        }
+        Annotation[][] all = executable.getParameterAnnotations();
+        if (all == null || index < 0 || index >= all.length || all[index] == null)
+        {
+            return new Annotation[0];
+        }
+        return all[index];
+    }
+
     public <T extends Annotation> T getAnnotation(Class<T> annotationClass)
     {
+        Annotation[] all = declaredAnnotations();
+        for (int i = 0; i < all.length; i++)
+        {
+            if (all[i].annotationType() == annotationClass)
+            {
+                return (T)all[i];
+            }
+        }
         return null;
     }
 
     public <T extends Annotation> T[] getAnnotationsByType(Class<T> annotationClass)
     {
-        return (T[])java.lang.reflect.Array.newInstance(annotationClass, 0);
+        return getDeclaredAnnotationsByType(annotationClass);
     }
 
     public Annotation[] getAnnotations()
     {
-        return new Annotation[0];
+        return declaredAnnotations();
     }
 
     public <T extends Annotation> T getDeclaredAnnotation(Class<T> annotationClass)
     {
-        return null;
+        return getAnnotation(annotationClass);
     }
 
     public <T extends Annotation> T[] getDeclaredAnnotationsByType(Class<T> annotationClass)
     {
-        return (T[])java.lang.reflect.Array.newInstance(annotationClass, 0);
+        Annotation[] all = declaredAnnotations();
+        int count = 0;
+        for (int i = 0; i < all.length; i++)
+        {
+            if (all[i].annotationType() == annotationClass)
+            {
+                count++;
+            }
+        }
+        T[] result = (T[])Array.newInstance(annotationClass, count);
+        int at = 0;
+        for (int i = 0; i < all.length; i++)
+        {
+            if (all[i].annotationType() == annotationClass)
+            {
+                result[at++] = (T)all[i];
+            }
+        }
+        return result;
     }
 
     public Annotation[] getDeclaredAnnotations()
     {
-        return new Annotation[0];
+        return declaredAnnotations();
     }
 
     public boolean isAnnotationPresent(Class<? extends Annotation> annotationClass)
     {
-        return false;
+        return getAnnotation(annotationClass) != null;
     }
 
     public String toString()
