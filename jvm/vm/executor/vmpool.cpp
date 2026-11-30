@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
 
 namespace
 {
@@ -10,33 +11,53 @@ const size_t kHeaderSize = 16;
 const int kClassCount = 16;   // 16, 32, ... 256 bytes
 const int kCacheLimit = 1024; // blocks per class per thread
 
+// Zero-initialised, trivially destructible state: every access compiles to a
+// plain %fs-relative load or store.  A constructor or destructor would make
+// the compiler emit a __tls_init guard call on every access, and the
+// interpreter allocates and releases these blocks for every Java call.
 struct ThreadPool
 {
 	void *free_list[kClassCount];
 	int cached[kClassCount];
-
-	ThreadPool()
-	{
-		memset(free_list, 0, sizeof(free_list));
-		memset(cached, 0, sizeof(cached));
-	}
-
-	~ThreadPool()
-	{
-		for (int i = 0; i < kClassCount; i++)
-		{
-			void *block = free_list[i];
-			while (block)
-			{
-				void *next = *(void **)block;
-				std::free(block);
-				block = next;
-			}
-		}
-	}
 };
 
 thread_local ThreadPool g_pool;
+thread_local bool t_pool_cleanup = false;
+pthread_key_t g_pool_key;
+pthread_once_t g_pool_key_once = PTHREAD_ONCE_INIT;
+
+// The cached blocks are released when their thread exits; the key destructor
+// keeps the same bound without putting a guarded thread_local in the hot path.
+void PoolReleaseAll(void *arg)
+{
+	ThreadPool *pool = static_cast<ThreadPool *>(arg);
+	for (int i = 0; i < kClassCount; i++)
+	{
+		void *block = pool->free_list[i];
+		while (block)
+		{
+			void *next = *(void **)block;
+			std::free(block);
+			block = next;
+		}
+	}
+}
+
+void PoolCreateKey()
+{
+	pthread_key_create(&g_pool_key, PoolReleaseAll);
+}
+
+inline void PoolRegisterCleanup()
+{
+	if (t_pool_cleanup)
+	{
+		return;
+	}
+	t_pool_cleanup = true;
+	pthread_once(&g_pool_key_once, PoolCreateKey);
+	pthread_setspecific(g_pool_key, &g_pool);
+}
 
 inline int ClassOf(size_t size)
 {
@@ -64,6 +85,7 @@ void *VmPoolAlloc(size_t size)
 	}
 	else
 	{
+		PoolRegisterCleanup();
 		block = std::malloc(kHeaderSize + ClassSize(cls));
 		if (!block)
 		{

@@ -3,6 +3,7 @@
 #include "scheduler.h"
 
 #include <atomic>
+#include <pthread.h>
 #include <thread>
 
 namespace {
@@ -29,21 +30,31 @@ std::atomic<int> t_heap_threads(0);
 std::atomic<bool> t_gc_concurrent(false);
 
 // Registration is released when the thread exits, so a transient embedder
-// thread does not disable the fast path for the rest of the process.
-struct HeapThreadRegistration
-{
-	bool active;
-	HeapThreadRegistration() : active(false) {}
-	~HeapThreadRegistration()
-	{
-		if (active)
-		{
-			t_heap_threads.fetch_sub(1, std::memory_order_seq_cst);
-		}
-	}
-};
+// thread does not disable the fast path for the rest of the process.  The
+// flag is a plain bool (no guarded thread_local on the hot path) and the
+// release runs from a pthread key destructor instead of a TLS object's
+// destructor, which would make every access go through __tls_init.
+thread_local bool t_heap_registered = false;
+pthread_key_t t_heap_thread_key;
+pthread_once_t t_heap_thread_key_once = PTHREAD_ONCE_INIT;
 
-thread_local HeapThreadRegistration t_heap_registration;
+void HeapThreadExit(void *)
+{
+	t_heap_threads.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+void CreateHeapThreadKey()
+{
+	pthread_key_create(&t_heap_thread_key, HeapThreadExit);
+}
+
+void RegisterHeapThread()
+{
+	t_heap_registered = true;
+	t_heap_threads.fetch_add(1, std::memory_order_seq_cst);
+	pthread_once(&t_heap_thread_key_once, CreateHeapThreadKey);
+	pthread_setspecific(t_heap_thread_key, &t_heap_registered);
+}
 
 } // namespace
 
@@ -91,10 +102,9 @@ VMLock::VMLock()
 	}
 	if (!t_collector_thread)
 	{
-		if (!t_heap_registration.active)
+		if (!t_heap_registered)
 		{
-			t_heap_registration.active = true;
-			t_heap_threads.fetch_add(1, std::memory_order_seq_cst);
+			RegisterHeapThread();
 			while (t_fast_inflight.load(std::memory_order_seq_cst) != 0)
 			{
 				std::this_thread::yield();
@@ -168,10 +178,9 @@ void VMLockResume(const VMLockSuspension &saved)
 	}
 	if (!t_collector_thread)
 	{
-		if (!t_heap_registration.active)
+		if (!t_heap_registered)
 		{
-			t_heap_registration.active = true;
-			t_heap_threads.fetch_add(1, std::memory_order_seq_cst);
+			RegisterHeapThread();
 		}
 		while (t_fast_inflight.load(std::memory_order_seq_cst) != 0)
 		{
