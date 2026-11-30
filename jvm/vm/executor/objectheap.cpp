@@ -301,13 +301,6 @@ bool ObjectHeap::initialize(int init_size)
 	objs.assign(slots, NULL);
 	sequence = 1;
 	ConfigureFromEnvironment();
-	if (ref_index_incremental)
-	{
-		// One entry per live object.  Reserving up front keeps the hash table
-		// from rehashing while objects are registered one by one; the slot
-		// vector was already sized for -Xms just above.
-		ref_index.reserve(objs.size());
-	}
 	const char *impl_env = getenv("DARKS_JVM_GC_IMPL");
 	if (collector)
 	{
@@ -702,14 +695,7 @@ bool ObjectHeap::LookupRefIndex(const OBJECT_REF *candidate, OBJECT_REF &index) 
 	{
 		return false;
 	}
-	std::unordered_map<const OBJECT_REF *, OBJECT_REF>::const_iterator it =
-		ref_index.find(candidate);
-	if (it == ref_index.end())
-	{
-		return false;
-	}
-	index = it->second;
-	return true;
+	return ref_index.lookup(candidate, index);
 }
 
 void ObjectHeap::IndexObject(lpObject obj)
@@ -722,7 +708,7 @@ void ObjectHeap::IndexObject(lpObject obj)
 	{
 		MaybeShrinkRefIndex();
 	}
-	ref_index[&obj->index] = obj->index;
+	ref_index.set(&obj->index, obj->index);
 }
 
 void ObjectHeap::UnindexObject(lpObject obj)
@@ -766,7 +752,7 @@ void ObjectHeap::RebuildRefIndex()
 	{
 		if (objs[i])
 		{
-			ref_index[&objs[i]->index] = static_cast<OBJECT_REF>(i);
+				ref_index.set(&objs[i]->index, static_cast<OBJECT_REF>(i));
 		}
 	}
 }
@@ -789,14 +775,13 @@ void ObjectHeap::RepairRefIndexIfNeeded()
 void ObjectHeap::MaybeShrinkRefIndex()
 {
 	ref_index_shrink_pending = false;
-	const size_t buckets = ref_index.bucket_count();
-	if (buckets <= 4096 || ref_index.size() * 8 >= buckets)
+	if (!ref_index.sparse())
 	{
 		return;
 	}
 	// Most entries were freed; the sweep only set the flag, the rehash itself
 	// happens here on the mutator thread instead of inside the pause.
-	ref_index.rehash(ref_index.size() * 2 + 1);
+	ref_index.compact();
 	ref_index_shrinks++;
 }
 
@@ -824,9 +809,8 @@ bool ObjectHeap::RefIndexMatchesHeap() const
 			continue;
 		}
 		live++;
-		std::unordered_map<const OBJECT_REF *, OBJECT_REF>::const_iterator it =
-			ref_index.find(&obj->index);
-		if (it == ref_index.end() || it->second != static_cast<OBJECT_REF>(i))
+		OBJECT_REF slot = 0;
+		if (!ref_index.lookup(&obj->index, slot) || slot != static_cast<OBJECT_REF>(i))
 		{
 			return false;
 		}
@@ -1445,8 +1429,7 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 	// A large drop in live objects leaves the hash table oversized.  Only
 	// record the intent here; the rehash runs on the next allocation so the
 	// pause keeps its length.
-	if (ref_index_incremental && ref_index.bucket_count() > 4096 &&
-	    ref_index.size() * 8 < ref_index.bucket_count())
+	if (ref_index_incremental && ref_index.sparse())
 	{
 		ref_index_shrink_pending = true;
 	}
@@ -1743,8 +1726,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 		// A large drop in live objects leaves the hash table oversized.  Only
 		// record the intent here; the rehash runs on the next allocation so
 		// the pause keeps its length.
-		if (ref_index_incremental && ref_index.bucket_count() > 4096 &&
-		    ref_index.size() * 8 < ref_index.bucket_count())
+		if (ref_index_incremental && ref_index.sparse())
 		{
 			ref_index_shrink_pending = true;
 		}
@@ -2392,8 +2374,7 @@ void ObjectHeap::CmsFinishSweepLocked()
 	}
 	threshold = next_threshold;
 
-	if (ref_index_incremental && ref_index.bucket_count() > 4096 &&
-	    ref_index.size() * 8 < ref_index.bucket_count())
+	if (ref_index_incremental && ref_index.sparse())
 	{
 		ref_index_shrink_pending = true;
 	}
@@ -2413,10 +2394,11 @@ void ObjectHeap::CmsFinishSweepLocked()
 		        "[gcstat] run=%d mode=cms phase=sweep-done sweep_ms=%.2f "
 		        "swept_slots=%zu freed_objs=%zu freed_bytes=%zu "
 		        "live_after=%zu objs_after=%zu threshold_after=%zu "
-		        "ref_entries=%zu ref_shrinks=%zu\n",
+		        "ref_entries=%zu ref_cap=%zu ref_shrinks=%zu\n",
 		        gc_runs, cms_sweep_ms, cms_swept_slots,
 		        cms_sweep_freed_objects, cms_sweep_freed_bytes, live_bytes,
-		        live_objects, threshold, ref_index.size(), ref_index_shrinks);
+		        live_objects, threshold, ref_index.size(),
+		        ref_index.capacity(), ref_index_shrinks);
 	}
 }
 

@@ -6,6 +6,7 @@
 #include "vmmutex.h"
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -14,6 +15,203 @@
 
 class ThreadStack;
 class GCCollector;
+
+// Open-addressing map from an object's index-field address to its heap slot.
+// The collector indexes every live object, so a node-based map paid one
+// allocation per registration and a pointer chase per lookup; probing one
+// inline array keeps both cheap.  Deletions leave tombstones that a rehash
+// drops.  The map is only touched under VMLock (see ObjectHeap::ref_index).
+class RefIndexTable
+{
+public:
+	RefIndexTable() : used(0), dead(0) {}
+
+	size_t size() const { return used; }
+	size_t capacity() const { return keys.size(); }
+
+	void clear()
+	{
+		keys.clear();
+		values.clear();
+		used = 0;
+		dead = 0;
+	}
+
+	bool lookup(const OBJECT_REF *key, OBJECT_REF &value) const
+	{
+		if (keys.empty())
+		{
+			return false;
+		}
+		const size_t mask = keys.size() - 1;
+		size_t i = Hash(key) & mask;
+		for (;;)
+		{
+			const OBJECT_REF *k = keys[i];
+			if (!k)
+			{
+				return false;
+			}
+			if (k == key)
+			{
+				value = values[i];
+				return true;
+			}
+			i = (i + 1) & mask;
+		}
+	}
+
+	void set(const OBJECT_REF *key, OBJECT_REF value)
+	{
+		// 72% keeps a full garbage-plus-live index inside one power-of-two
+		// array: growing here costs a second array next to the old one and
+		// the peak is what a long steady run is charged for.
+		if (keys.empty() || (used + dead + 1) * 100 > keys.size() * 72)
+		{
+			Grow();
+		}
+		Insert(key, value);
+	}
+
+	void erase(const OBJECT_REF *key)
+	{
+		if (keys.empty())
+		{
+			return;
+		}
+		const size_t mask = keys.size() - 1;
+		size_t i = Hash(key) & mask;
+		for (;;)
+		{
+			const OBJECT_REF *k = keys[i];
+			if (!k)
+			{
+				return;
+			}
+			if (k == key)
+			{
+				keys[i] = Tombstone();
+				values[i] = 0;
+				used--;
+				dead++;
+				// Keep probing bounded: a sweep that frees most entries
+				// re-packs instead of leaving the array tombstone-heavy.
+				if (dead > used / 2 + 1024)
+				{
+					Rehash(keys.size());
+				}
+				return;
+			}
+			i = (i + 1) & mask;
+		}
+	}
+
+	// True when most entries are gone and the array can be compacted.
+	bool sparse() const
+	{
+		return keys.size() > 4096 && used * 4 < keys.size();
+	}
+
+	void compact()
+	{
+		if (used == 0)
+		{
+			clear();
+			return;
+		}
+		size_t want = 1024;
+		while (want < used * 3)
+		{
+			want <<= 1;
+		}
+		Rehash(want);
+	}
+
+private:
+	static const OBJECT_REF *Tombstone()
+	{
+		return reinterpret_cast<const OBJECT_REF *>(static_cast<uintptr_t>(1));
+	}
+
+	static size_t Hash(const OBJECT_REF *p)
+	{
+		size_t h = reinterpret_cast<size_t>(p) >> 3;
+		h *= static_cast<size_t>(0x9E3779B97F4A7C15ull);
+		return h ^ (h >> 29);
+	}
+
+	void Grow()
+	{
+		size_t want = keys.empty() ? 1024 : keys.size();
+		while ((used + dead + 1) * 100 > want * 72)
+		{
+			want <<= 1;
+		}
+		Rehash(want);
+	}
+
+	void Insert(const OBJECT_REF *key, OBJECT_REF value)
+	{
+		const size_t mask = keys.size() - 1;
+		size_t i = Hash(key) & mask;
+		size_t tomb = static_cast<size_t>(-1);
+		for (;;)
+		{
+			const OBJECT_REF *k = keys[i];
+			if (!k)
+			{
+				if (tomb != static_cast<size_t>(-1))
+				{
+					i = tomb;
+					dead--;
+				}
+				keys[i] = key;
+				values[i] = value;
+				used++;
+				return;
+			}
+			if (k == Tombstone())
+			{
+				if (tomb == static_cast<size_t>(-1))
+				{
+					tomb = i;
+				}
+			}
+			else if (k == key)
+			{
+				values[i] = value;
+				return;
+			}
+			i = (i + 1) & mask;
+		}
+	}
+
+	void Rehash(size_t capacity)
+	{
+		std::vector<const OBJECT_REF *> old_keys;
+		std::vector<OBJECT_REF> old_values;
+		old_keys.swap(keys);
+		old_values.swap(values);
+		keys.assign(capacity, NULL);
+		values.assign(capacity, 0);
+		used = 0;
+		dead = 0;
+		for (size_t i = 0; i < old_keys.size(); i++)
+		{
+			const OBJECT_REF *k = old_keys[i];
+			if (k && k != Tombstone())
+			{
+				Insert(k, old_values[i]);
+			}
+		}
+	}
+
+	std::vector<const OBJECT_REF *> keys;
+	std::vector<OBJECT_REF> values;
+	size_t used;
+	size_t dead;
+};
+
 
 // ObjectHeap owns every Java object. References (LPOBJECT_REF) are pointers to
 // an object's "index" field, so objects must never move; the collector is a
@@ -537,7 +735,7 @@ private:
 	std::vector<unsigned char> marked;
 	std::vector<OBJECT_REF> mark_stack;
 	std::vector<OBJECT_REF> weak_reference_objects;
-	std::unordered_map<const OBJECT_REF *, OBJECT_REF> ref_index;
+	RefIndexTable ref_index;
 	bool ref_index_incremental;
 	bool ref_index_shrink_pending;
 	bool lazy_sweep;
