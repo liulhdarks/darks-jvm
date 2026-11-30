@@ -4002,7 +4002,8 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		op_stack->top(ann_arg_slots, ann_recv);
 		lpObject ann_obj = NULL;
 		if (ann_recv.heapPtr &&
-		    VMContext::object_heap->GetObject(ann_recv.heapPtr, ann_obj) && ann_obj)
+		    VMContext::object_heap->GetObject(ann_recv.heapPtr, ann_obj) && ann_obj &&
+		    !ann_obj->varants.empty())
 		{
 			std::string ann_key = std::string("ann:") + method->methodName->GetName();
 			FIELD_MAP::iterator ann_it = ann_obj->varants.find(ann_key);
@@ -4717,20 +4718,36 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
 		NativeValue() { a = 0; }
 	};
 
-	vector<ffi_type*> arg_types;
-	vector<void*> arg_values;
-	vector<NativeValue> values;
-	arg_types.reserve(static_cast<size_t>(count) + 2);
-	arg_values.reserve(static_cast<size_t>(count) + 2);
-	// Reserve up front so that pointers stored in arg_values stay valid.
-	values.resize(static_cast<size_t>(count) + 2);
+	// The JNI call scratch arrays are sized once up front.  Most natives take
+	// a couple of arguments, and growing these vectors was the largest single
+	// allocation site in a sampled profile of the steady-state workload.
+	enum { kInlineNativeArgs = 8 };
+	ffi_type *inline_types[kInlineNativeArgs];
+	void *inline_values[kInlineNativeArgs];
+	NativeValue inline_cells[kInlineNativeArgs];
+	vector<ffi_type *> heap_types;
+	vector<void *> heap_values;
+	vector<NativeValue> heap_cells;
+	const size_t cells = static_cast<size_t>(count) + 2;
+	ffi_type **arg_types = inline_types;
+	void **arg_values = inline_values;
+	NativeValue *values = inline_cells;
+	if (cells > kInlineNativeArgs)
+	{
+		heap_types.resize(cells);
+		heap_values.resize(cells);
+		heap_cells.resize(cells);
+		arg_types = &heap_types[0];
+		arg_values = &heap_values[0];
+		values = &heap_cells[0];
+	}
 
-	arg_types.push_back(&ffi_type_pointer);          // JNIEnv*
-	arg_values.push_back(&values[0].p);
+	arg_types[0] = &ffi_type_pointer;          // JNIEnv*
+	arg_values[0] = &values[0].p;
 	values[0].p = jni_env;
 
-	arg_types.push_back(&ffi_type_pointer);      // receiver (jclass/jobject)
-	arg_values.push_back(&values[1].p);
+	arg_types[1] = &ffi_type_pointer;      // receiver (jclass/jobject)
+	arg_values[1] = &values[1].p;
 	if (method->isStatic())
 	{
 		values[1].p = (void*)clazz;
@@ -4738,9 +4755,7 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
 
 	// Pop the Java arguments in reverse order, filling the value cells from
 	// the end towards the front.
-	size_t base = arg_values.size();
-	arg_values.resize(base + count);
-	arg_types.resize(base + count);
+	const size_t base = 2;
 	for (int i = count - 1; i >= 0; i--)
 	{
 		TypeDesc desc = type_desc[i];
@@ -4901,8 +4916,8 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
 	}
 
 	ffi_cif cif;
-	if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, static_cast<unsigned int>(arg_types.size()),
-	                 result_ffi_type, arg_types.data()) != FFI_OK)
+	if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, static_cast<unsigned int>(cells),
+	                 result_ffi_type, arg_types) != FFI_OK)
 	{
 		throw new VMExecutorException("Failed to prepare libffi call interface.");
 	}
@@ -4911,7 +4926,7 @@ bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
 	Scheduler::Instance().EnterNative();
 	try
 	{
-		ffi_call(&cif, (void (*)(void))native_func, &ret, arg_values.data());
+		ffi_call(&cif, (void (*)(void))native_func, &ret, arg_values);
 	}
 	catch (VMException *e)
 	{
@@ -5713,14 +5728,40 @@ bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
 bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
                               bool this_var)
 {
+	// Arguments are reversed through a temporary LIFO.  Keeping that LIFO in
+	// a pool block cost two pool operations for every call, including calls
+	// with no arguments; the usual argument lists fit in a stack buffer.
+	class TempSlots
+	{
+	public:
+		Slot *slots;
+		int index;
+		TempSlots(Slot *s) : slots(s), index(0) {}
+		void push(Slot v) { slots[index++] = v; }
+		bool pop(Slot &v)
+		{
+			if (index <= 0)
+			{
+				return false;
+			}
+			v = slots[--index];
+			return true;
+		}
+	};
+
 	Slot s1, s2;
 	int count = type_desc.size();
-	void *tmp_mem = VmPoolAlloc(sizeof(OperStack));
-	if (!tmp_mem)
+	enum { kInlineArgSlots = 32 };
+	Slot inline_slots[kInlineArgSlots];
+	const int need = count * 2;
+	Slot *arg_slots = inline_slots;
+	Slot *heap_slots = NULL;
+	if (need > kInlineArgSlots)
 	{
-		throw new VMExecutorException("Frame storage is unavailable.");
+		heap_slots = new Slot[need];
+		arg_slots = heap_slots;
 	}
-	lpOperStack tmp_stack = new (tmp_mem) OperStack(count * 2);
+	TempSlots tmp_stack(arg_slots);
 	for (int i = count - 1; i >= 0; i--)
 	{
 		const TypeDesc &desc = type_desc[i];
@@ -5741,15 +5782,15 @@ bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_d
 		case DT_REF:
 			if (op_stack->pop(s1))
 			{
-				tmp_stack->push(s1);
+				tmp_stack.push(s1);
 			}
 			break;
 		case DT_LONG:
 		case DT_DOUBLE:
 			op_stack->pop(s1);
-			tmp_stack->push(s1);
+			tmp_stack.push(s1);
 			op_stack->pop(s1);
-			tmp_stack->push(s1);
+			tmp_stack.push(s1);
 			break;
 		default:
 			break;
@@ -5783,15 +5824,15 @@ bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_d
 		case DT_INT:
 		case DT_ARRAY:
 		case DT_REF:
-			if (tmp_stack->pop(s1))
+			if (tmp_stack.pop(s1))
 			{
 				frame->local_var_table->set(index++, s1);
 			}
 			break;
 		case DT_LONG:
 		case DT_DOUBLE:
-			tmp_stack->pop(s1);
-			tmp_stack->pop(s2);
+			tmp_stack.pop(s1);
+			tmp_stack.pop(s2);
 			frame->local_var_table->set(index++, s1);
 			frame->local_var_table->set(index++, s2);
 			break;
@@ -5800,11 +5841,10 @@ bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_d
 		}
 	}
 
-	if (tmp_stack)
+	if (heap_slots)
 	{
-		tmp_stack->~OperStack();
-		VmPoolFree(tmp_stack);
-		tmp_stack = NULL;
+		delete[] heap_slots;
+		heap_slots = NULL;
 	}
 	return true;
 }
@@ -5867,18 +5907,44 @@ bool StackFrame::ExecuteNewObjectArray(U2 index)
 	}
 	// anewarray names the *component* type; the new object has the array
 	// class "[" + component (needed for checkcast/instanceof on arrays).
-	std::string component(cc->utf8->bytes);
-	std::string array_name;
-	if (!component.empty() && component[0] == '[')
+	// anewarray runs for every object-array creation (varargs, string
+	// arrays).  The class name only feeds the lookup, so format it on the
+	// stack instead of building two strings.
+	const char *component = cc->utf8->bytes;
+	const size_t component_len = strlen(component);
+	char name_buf[256];
+	std::string name_heap;
+	const char *array_name;
+	if (component[0] == '[')
 	{
-		array_name = std::string("[") + component;
+		if (component_len + 1 < sizeof(name_buf))
+		{
+			name_buf[0] = '[';
+			memcpy(name_buf + 1, component, component_len + 1);
+			array_name = name_buf;
+		}
+		else
+		{
+			name_heap = std::string("[") + component;
+			array_name = name_heap.c_str();
+		}
+	}
+	else if (component_len + 3 < sizeof(name_buf))
+	{
+		name_buf[0] = '[';
+		name_buf[1] = 'L';
+		memcpy(name_buf + 2, component, component_len);
+		name_buf[2 + component_len] = ';';
+		name_buf[3 + component_len] = '\0';
+		array_name = name_buf;
 	}
 	else
 	{
-		array_name = "[L" + component + ";";
+		name_heap = "[L" + std::string(component) + ";";
+		array_name = name_heap.c_str();
 	}
 	lpClass array_class = NULL;
-	if (!FindClassOrError(class_loader, array_name.c_str(), array_class))
+	if (!FindClassOrError(class_loader, array_name, array_class))
 	{
 		return false;
 	}
