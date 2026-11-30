@@ -53,7 +53,9 @@ enum
 	// ExceptionEvent() (which would attach the stack trace twice).
 	STATUS_UNWIND = 7,
 	// _return: no value to hand to the caller, the frame loop only pops.
-	STATUS_RETURNED_VOID = 8
+	STATUS_RETURNED_VOID = 8,
+	// lreturn/dreturn: two slots on the operand stack form the value.
+	STATUS_RETURNED_WIDE = 9
 };
 
 struct ProgramPool
@@ -250,24 +252,47 @@ int OpLength(unsigned char op)
 	case aconst_null:
 	case iconst_m1: case iconst_0: case iconst_1: case iconst_2:
 	case iconst_3: case iconst_4: case iconst_5:
+	case lconst_0: case lconst_1:
+	case fconst_0: case fconst_1: case fconst_2:
+	case dconst_0: case dconst_1:
 	case _pop: case _pop2:
 	case dup: case dup2:
+	case dup_x1: case dup_x2: case dup2_x1: case dup2_x2: case _swap:
 	case iadd: case isub: case imul:
 	case iand: case ior: case ixor:
 	case ishl: case ishr: case iushr:
 	case ineg:
+	case ladd: case lsub: case lmul: case ldiv: case lrem: case lneg:
+	case land: case lor: case lxor: case lshl: case lshr: case lushr:
+	case fadd: case fsub: case fmul: case fdiv: case frem: case fneg:
+	case dadd: case dsub: case dmul: case ddiv: case drem: case dneg:
+	case idiv: case irem:
+	case lcmp: case fcmpl: case fcmpg: case dcmpl: case dcmpg:
 	case i2b: case i2c: case i2s:
-	case ireturn: case areturn: case _return:
+	case i2l: case i2f: case i2d:
+	case l2i: case l2f: case l2d:
+	case f2i: case f2l: case f2d:
+	case d2i: case d2l: case d2f:
+	case ireturn: case lreturn: case freturn: case dreturn: case areturn:
+	case _return:
 		return 1;
 
 	case bipush:
 	case iload: case aload:
+	case lload: case dload: case fload:
 	case istore: case astore:
+	case lstore: case dstore: case fstore:
 		return 2;
 	case iload_0: case iload_1: case iload_2: case iload_3:
 	case aload_0: case aload_1: case aload_2: case aload_3:
+	case lload_0: case lload_1: case lload_2: case lload_3:
+	case dload_0: case dload_1: case dload_2: case dload_3:
+	case fload_0: case fload_1: case fload_2: case fload_3:
 	case istore_0: case istore_1: case istore_2: case istore_3:
 	case astore_0: case astore_1: case astore_2: case astore_3:
+	case lstore_0: case lstore_1: case lstore_2: case lstore_3:
+	case dstore_0: case dstore_1: case dstore_2: case dstore_3:
+	case fstore_0: case fstore_1: case fstore_2: case fstore_3:
 		return 1;
 
 	case newarray:
@@ -420,6 +445,8 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 			d.a = S2At(codes, start + 1);
 			break;
 		case iload: case aload: case istore: case astore:
+		case lload: case dload: case fload:
+		case lstore: case dstore: case fstore:
 			d.a = codes[start + 1];
 			break;
 		case iload_0: case iload_1: case iload_2: case iload_3:
@@ -428,11 +455,29 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 		case aload_0: case aload_1: case aload_2: case aload_3:
 			d.a = op - aload_0;
 			break;
+		case lload_0: case lload_1: case lload_2: case lload_3:
+			d.a = op - lload_0;
+			break;
+		case dload_0: case dload_1: case dload_2: case dload_3:
+			d.a = op - dload_0;
+			break;
+		case fload_0: case fload_1: case fload_2: case fload_3:
+			d.a = op - fload_0;
+			break;
 		case istore_0: case istore_1: case istore_2: case istore_3:
 			d.a = op - istore_0;
 			break;
 		case astore_0: case astore_1: case astore_2: case astore_3:
 			d.a = op - astore_0;
+			break;
+		case lstore_0: case lstore_1: case lstore_2: case lstore_3:
+			d.a = op - lstore_0;
+			break;
+		case dstore_0: case dstore_1: case dstore_2: case dstore_3:
+			d.a = op - dstore_0;
+			break;
+		case fstore_0: case fstore_1: case fstore_2: case fstore_3:
+			d.a = op - fstore_0;
 			break;
 		case iinc:
 			d.a = codes[start + 1];
@@ -540,6 +585,26 @@ private:
 		return buf;
 	}
 
+	// The float/double literals pushed by fconst_/dconst_ appear only as the
+	// small integers 0..2.  LLVM writes floating point constants as the 64-bit
+	// double bit pattern and converts to the declared type, so a float literal
+	// uses the same text.
+	static std::string Float(int v)
+	{
+		static const char *const kBits[3] = {
+			"0x0000000000000000", "0x3FF0000000000000", "0x4000000000000000"
+		};
+		return kBits[v < 0 ? 0 : (v > 2 ? 2 : v)];
+	}
+
+	static std::string Double(int v)
+	{
+		static const char *const kBits[2] = {
+			"0x0000000000000000", "0x3FF0000000000000"
+		};
+		return kBits[v == 0 ? 0 : 1];
+	}
+
 	std::string Block(const std::string &base)
 	{
 		char buf[64];
@@ -644,6 +709,161 @@ private:
 		StoreSp(n);
 	}
 
+	// Long and double values occupy two operand slots, low 32 bits in the
+	// lower slot, matching OperStack::push(LONG64) and StackFrame::popLong.
+	std::string PopLong()
+	{
+		const std::string hi = PopI32();
+		const std::string lo = PopI32();
+		const std::string lo64 = Temp();
+		out += "  " + lo64 + " = zext i32 " + lo + " to i64\n";
+		const std::string hi64 = Temp();
+		out += "  " + hi64 + " = zext i32 " + hi + " to i64\n";
+		const std::string sh = Temp();
+		out += "  " + sh + " = shl i64 " + hi64 + ", 32\n";
+		const std::string v = Temp();
+		out += "  " + v + " = or i64 " + lo64 + ", " + sh + "\n";
+		return v;
+	}
+
+	void PushLong(const std::string &v)
+	{
+		const std::string lo = Temp();
+		out += "  " + lo + " = trunc i64 " + v + " to i32\n";
+		const std::string sh = Temp();
+		out += "  " + sh + " = lshr i64 " + v + ", 32\n";
+		const std::string hi = Temp();
+		out += "  " + hi + " = trunc i64 " + sh + " to i32\n";
+		PushI32(lo);
+		PushI32(hi);
+	}
+
+	std::string PopDouble()
+	{
+		const std::string v = PopLong();
+		const std::string d = Temp();
+		out += "  " + d + " = bitcast i64 " + v + " to double\n";
+		return d;
+	}
+
+	void PushDouble(const std::string &d)
+	{
+		const std::string v = Temp();
+		out += "  " + v + " = bitcast double " + d + " to i64\n";
+		PushLong(v);
+	}
+
+	std::string PopFloat()
+	{
+		const std::string v = PopI32();
+		const std::string f = Temp();
+		out += "  " + f + " = bitcast i32 " + v + " to float\n";
+		return f;
+	}
+
+	void PushFloat(const std::string &f)
+	{
+		const std::string v = Temp();
+		out += "  " + v + " = bitcast float " + f + " to i32\n";
+		PushI32(v);
+	}
+
+	std::string LoadLocalHalf(int index)
+	{
+		const std::string q = I32Ptr(LocalSlot(index));
+		const std::string v = Temp();
+		out += "  " + v + " = load i32, i32* " + q + ", align 4\n";
+		return v;
+	}
+
+	void StoreLocalHalf(int index, const std::string &v)
+	{
+		const std::string q = I32Ptr(LocalSlot(index));
+		out += "  store i32 " + v + ", i32* " + q + ", align 4\n";
+	}
+
+	void EmitI64Binop(const char *mnemonic)
+	{
+		const std::string b = PopLong();
+		const std::string a = PopLong();
+		const std::string r = Temp();
+		out += "  " + r + " = " + mnemonic + " i64 " + a + ", " + b + "\n";
+		PushLong(r);
+	}
+
+	void EmitI64Shift(const char *mnemonic)
+	{
+		const std::string amt_raw = PopI32();
+		const std::string a = PopLong();
+		const std::string amt = Temp();
+		out += "  " + amt + " = and i32 " + amt_raw + ", 63\n";
+		const std::string amt64 = Temp();
+		out += "  " + amt64 + " = zext i32 " + amt + " to i64\n";
+		const std::string r = Temp();
+		out += "  " + r + " = " + mnemonic + " i64 " + a + ", " + amt64 + "\n";
+		PushLong(r);
+	}
+
+	void EmitI64Compare()
+	{
+		const std::string b = PopLong();
+		const std::string a = PopLong();
+		const std::string gt = Temp();
+		out += "  " + gt + " = icmp sgt i64 " + a + ", " + b + "\n";
+		const std::string lt = Temp();
+		out += "  " + lt + " = icmp slt i64 " + a + ", " + b + "\n";
+		const std::string pos = Temp();
+		out += "  " + pos + " = select i1 " + gt + ", i32 1, i32 0\n";
+		const std::string neg = Temp();
+		out += "  " + neg + " = select i1 " + lt + ", i32 -1, i32 0\n";
+		const std::string r = Temp();
+		out += "  " + r + " = add i32 " + pos + ", " + neg + "\n";
+		PushI32(r);
+	}
+
+	// fcmpl/fcmpg pick opposite results for NaN, so `nan` is -1 or 1.
+	void EmitFloatCompare(const char *type, int nan)
+	{
+		const std::string b = PopI32();
+		const std::string a = PopI32();
+		const std::string bf = Temp();
+		out += "  " + bf + " = bitcast i32 " + b + " to " + type + "\n";
+		const std::string af = Temp();
+		out += "  " + af + " = bitcast i32 " + a + " to " + type + "\n";
+		const std::string gt = Temp();
+		out += "  " + gt + " = fcmp ogt " + type + " " + af + ", " + bf + "\n";
+		const std::string lt = Temp();
+		out += "  " + lt + " = fcmp olt " + type + " " + af + ", " + bf + "\n";
+		const std::string eq = Temp();
+		out += "  " + eq + " = fcmp oeq " + type + " " + af + ", " + bf + "\n";
+		const std::string less = Temp();
+		out += "  " + less + " = select i1 " + lt + ", i32 -1, i32 " + Int(nan) + "\n";
+		const std::string same = Temp();
+		out += "  " + same + " = select i1 " + eq + ", i32 0, i32 " + less + "\n";
+		const std::string r = Temp();
+		out += "  " + r + " = select i1 " + gt + ", i32 1, i32 " + same + "\n";
+		PushI32(r);
+	}
+
+	void EmitDoubleCompare(int nan)
+	{
+		const std::string b = PopDouble();
+		const std::string a = PopDouble();
+		const std::string gt = Temp();
+		out += "  " + gt + " = fcmp ogt double " + a + ", " + b + "\n";
+		const std::string lt = Temp();
+		out += "  " + lt + " = fcmp olt double " + a + ", " + b + "\n";
+		const std::string eq = Temp();
+		out += "  " + eq + " = fcmp oeq double " + a + ", " + b + "\n";
+		const std::string neg = Temp();
+		out += "  " + neg + " = select i1 " + lt + ", i32 -1, i32 " + Int(nan) + "\n";
+		const std::string mid = Temp();
+		out += "  " + mid + " = select i1 " + eq + ", i32 0, i32 " + neg + "\n";
+		const std::string r = Temp();
+		out += "  " + r + " = select i1 " + gt + ", i32 1, i32 " + mid + "\n";
+		PushI32(r);
+	}
+
 	void CopySlots(int src_base_delta, int count)
 	{
 		// Copies `count` slots starting at sp+src_base_delta to sp.
@@ -706,18 +926,38 @@ private:
 		case iconst_3: case iconst_4: case iconst_5:
 			PushI32(Int(d.op - iconst_0));
 			break;
+		case lconst_0: case lconst_1:
+			PushLong(Int(d.op - lconst_0));
+			break;
+		case fconst_0: case fconst_1: case fconst_2:
+			PushFloat(Float(d.op - fconst_0));
+			break;
+		case dconst_0: case dconst_1:
+			PushDouble(Double(d.op - dconst_0));
+			break;
 		case bipush:
 		case sipush:
 			PushI32(Int(d.a));
 			break;
 
 		case iload: case iload_0: case iload_1: case iload_2: case iload_3:
+		case fload: case fload_0: case fload_1: case fload_2: case fload_3:
 		{
 			const std::string p = LocalSlot(d.a);
 			const std::string q = I32Ptr(p);
 			const std::string v = Temp();
 			out += "  " + v + " = load i32, i32* " + q + ", align 4\n";
 			PushI32(v);
+			break;
+		}
+		case lload: case lload_0: case lload_1: case lload_2: case lload_3:
+		case dload: case dload_0: case dload_1: case dload_2: case dload_3:
+		{
+			// A wide local occupies two slots, low half first.
+			const std::string lo = LoadLocalHalf(d.a);
+			const std::string hi = LoadLocalHalf(d.a + 1);
+			PushI32(lo);
+			PushI32(hi);
 			break;
 		}
 		case aload: case aload_0: case aload_1: case aload_2: case aload_3:
@@ -729,11 +969,21 @@ private:
 			break;
 		}
 		case istore: case istore_0: case istore_1: case istore_2: case istore_3:
+		case fstore: case fstore_0: case fstore_1: case fstore_2: case fstore_3:
 		{
 			const std::string v = PopI32();
 			const std::string p = LocalSlot(d.a);
 			const std::string q = I32Ptr(p);
 			out += "  store i32 " + v + ", i32* " + q + ", align 4\n";
+			break;
+		}
+		case lstore: case lstore_0: case lstore_1: case lstore_2: case lstore_3:
+		case dstore: case dstore_0: case dstore_1: case dstore_2: case dstore_3:
+		{
+			const std::string hi = PopI32();
+			const std::string lo = PopI32();
+			StoreLocalHalf(d.a, lo);
+			StoreLocalHalf(d.a + 1, hi);
 			break;
 		}
 		case astore: case astore_0: case astore_1: case astore_2: case astore_3:
@@ -839,6 +1089,168 @@ private:
 			break;
 		}
 
+		case ladd: case lsub: case lmul: case land: case lor: case lxor:
+		{
+			const char *mnemonic = "add";
+			switch (d.op)
+			{
+			case ladd: mnemonic = "add"; break;
+			case lsub: mnemonic = "sub"; break;
+			case lmul: mnemonic = "mul"; break;
+			case land: mnemonic = "and"; break;
+			case lor: mnemonic = "or"; break;
+			default: mnemonic = "xor"; break;
+			}
+			EmitI64Binop(mnemonic);
+			break;
+		}
+		case lshl: case lshr: case lushr:
+		{
+			const char *mnemonic = d.op == lshl ? "shl"
+				: (d.op == lshr ? "ashr" : "lshr");
+			EmitI64Shift(mnemonic);
+			break;
+		}
+		case lneg:
+		{
+			const std::string a = PopLong();
+			const std::string r = Temp();
+			out += "  " + r + " = sub i64 0, " + a + "\n";
+			PushLong(r);
+			break;
+		}
+		case fadd: case fsub: case fmul: case fdiv:
+		{
+			const std::string b = PopFloat();
+			const std::string a = PopFloat();
+			const char *mnemonic = "fadd";
+			switch (d.op)
+			{
+			case fadd: mnemonic = "fadd"; break;
+			case fsub: mnemonic = "fsub"; break;
+			case fmul: mnemonic = "fmul"; break;
+			default: mnemonic = "fdiv"; break;
+			}
+			const std::string r = Temp();
+			out += "  " + r + " = " + mnemonic + " float " + a + ", " + b + "\n";
+			PushFloat(r);
+			break;
+		}
+		case fneg:
+		{
+			const std::string a = PopFloat();
+			const std::string r = Temp();
+			out += "  " + r + " = fneg float " + a + "\n";
+			PushFloat(r);
+			break;
+		}
+		case dadd: case dsub: case dmul: case ddiv:
+		{
+			const std::string b = PopDouble();
+			const std::string a = PopDouble();
+			const char *mnemonic = "fadd";
+			switch (d.op)
+			{
+			case dadd: mnemonic = "fadd"; break;
+			case dsub: mnemonic = "fsub"; break;
+			case dmul: mnemonic = "fmul"; break;
+			default: mnemonic = "fdiv"; break;
+			}
+			const std::string r = Temp();
+			out += "  " + r + " = " + mnemonic + " double " + a + ", " + b + "\n";
+			PushDouble(r);
+			break;
+		}
+		case dneg:
+		{
+			const std::string a = PopDouble();
+			const std::string r = Temp();
+			out += "  " + r + " = fneg double " + a + "\n";
+			PushDouble(r);
+			break;
+		}
+
+		case lcmp:
+			EmitI64Compare();
+			break;
+		case fcmpl:
+			EmitFloatCompare("float", -1);
+			break;
+		case fcmpg:
+			EmitFloatCompare("float", 1);
+			break;
+		case dcmpl:
+			EmitDoubleCompare(-1);
+			break;
+		case dcmpg:
+			EmitDoubleCompare(1);
+			break;
+
+		case i2l:
+		{
+			const std::string a = PopI32();
+			const std::string r = Temp();
+			out += "  " + r + " = sext i32 " + a + " to i64\n";
+			PushLong(r);
+			break;
+		}
+		case i2f:
+		{
+			const std::string a = PopI32();
+			const std::string r = Temp();
+			out += "  " + r + " = sitofp i32 " + a + " to float\n";
+			PushFloat(r);
+			break;
+		}
+		case i2d:
+		{
+			const std::string a = PopI32();
+			const std::string r = Temp();
+			out += "  " + r + " = sitofp i32 " + a + " to double\n";
+			PushDouble(r);
+			break;
+		}
+		case l2i:
+		{
+			const std::string a = PopLong();
+			const std::string r = Temp();
+			out += "  " + r + " = trunc i64 " + a + " to i32\n";
+			PushI32(r);
+			break;
+		}
+		case l2f:
+		{
+			const std::string a = PopLong();
+			const std::string r = Temp();
+			out += "  " + r + " = sitofp i64 " + a + " to float\n";
+			PushFloat(r);
+			break;
+		}
+		case l2d:
+		{
+			const std::string a = PopLong();
+			const std::string r = Temp();
+			out += "  " + r + " = sitofp i64 " + a + " to double\n";
+			PushDouble(r);
+			break;
+		}
+		case f2d:
+		{
+			const std::string a = PopFloat();
+			const std::string r = Temp();
+			out += "  " + r + " = fpext float " + a + " to double\n";
+			PushDouble(r);
+			break;
+		}
+		case d2f:
+		{
+			const std::string a = PopDouble();
+			const std::string r = Temp();
+			out += "  " + r + " = fptrunc double " + a + " to float\n";
+			PushFloat(r);
+			break;
+		}
+
 		case ifeq: case ifne: case iflt: case ifge: case ifgt: case ifle:
 		{
 			const std::string a = PopI32();
@@ -927,6 +1339,21 @@ private:
 			EmitStep(d);
 			return;
 
+		case dup_x1: case dup_x2: case dup2_x1: case dup2_x2: case _swap:
+			// These depend on the category of the slots they move, which the
+			// verifier tracks but a flat slot stack does not; the interpreter
+			// already reorders the slots exactly.
+		case idiv: case irem: case ldiv: case lrem:
+			// Divide-by-zero and MIN/-1 are exceptions or wrap-around cases.
+		case f2i: case f2l: case d2i: case d2l:
+			// Java saturates and maps NaN to zero; the LLVM casts are poison
+			// outside the representable range.
+		case frem: case drem:
+			// frem/drem lower to the libm calls fmodf/fmod, which are not
+			// resolvable from the JIT; the interpreter computes them in-process.
+			EmitStep(d);
+			return;
+
 		case monitorenter: case monitorexit:
 			EmitMonitor(d);
 			return;
@@ -941,8 +1368,14 @@ private:
 			return;
 
 		case ireturn:
+		case freturn:
 		case areturn:
 			EmitExit(d.pc, STATUS_RETURNED);
+			return;
+
+		case lreturn:
+		case dreturn:
+			EmitExit(d.pc, STATUS_RETURNED_WIDE);
 			return;
 
 		case _return:

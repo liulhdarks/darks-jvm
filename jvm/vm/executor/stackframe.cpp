@@ -1549,6 +1549,9 @@ const int LlvmStatusUnwind = 7;
 // darksllvm::Entry return value: the compiled body reached _return (no value).
 const int LlvmStatusReturnedVoid = 8;
 
+// darksllvm::Entry return value: lreturn/dreturn, two slots form the value.
+const int LlvmStatusReturnedWide = 9;
+
 int LlvmPoll(void *frame, int *exit_pc, int *exit_op, int target_pc,
              int operand_index)
 {
@@ -1723,6 +1726,29 @@ EventNotify StackFrame::NativeReturn(bool has_value)
 	return EN_POP;
 }
 
+EventNotify StackFrame::NativeReturnWide()
+{
+	// Same hand-off as the interpreter's lreturn/dreturn: the two slots are
+	// low half below, high half on top, so pop high first.
+	Slot hi;
+	Slot lo;
+	op_stack->pop(hi);
+	op_stack->pop(lo);
+	if (prev_frame)
+	{
+		prev_frame->op_stack->push(lo);
+		prev_frame->op_stack->push(hi);
+	}
+	else
+	{
+		thread_stack->return_value = lo;
+		thread_stack->return_value_hi = hi;
+		thread_stack->return_wide = true;
+		thread_stack->has_return = true;
+	}
+	return EN_POP;
+}
+
 EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 {
 	int exit_pc = pc;
@@ -1755,6 +1781,11 @@ EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 	if (status == LlvmStatusReturnedVoid)
 	{
 		return NativeReturn(false);
+	}
+	if (status == LlvmStatusReturnedWide)
+	{
+		// lreturn/dreturn: two slots form the value.
+		return NativeReturnWide();
 	}
 	if (status == EN_YIELD || status == EN_SAFEPOINT)
 	{

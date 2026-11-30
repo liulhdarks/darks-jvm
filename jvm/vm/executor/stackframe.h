@@ -136,11 +136,15 @@ private:
 
 	EventNotify ExecuteLlvm(const darksllvm::Program *program);
 
-	// LLVM tier: the compiled body stopped on ireturn/areturn/_return.  Moves
-	// the return value to the caller frame (or the thread result) exactly like
-	// the interpreter's return handler, so the frame loop can pop this frame
-	// without replaying the bytecode.
+	// LLVM tier: the compiled body stopped on ireturn/areturn/freturn/_return.
+	// Moves the return value to the caller frame (or the thread result)
+	// exactly like the interpreter's return handler, so the frame loop can pop
+	// this frame without replaying the bytecode.
 	EventNotify NativeReturn(bool has_value);
+
+	// LLVM tier: the compiled body stopped on lreturn/dreturn, which carry two
+	// operand slots (long/double) like the interpreter's handler.
+	EventNotify NativeReturnWide();
 
 	U2 ReadU2();
 

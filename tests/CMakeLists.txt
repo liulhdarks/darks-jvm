@@ -136,6 +136,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitArrayOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWidenOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitLongOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitSwitchOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitMonitorOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
@@ -629,6 +630,31 @@ if(JAVAC)
                         "-DEXPECT_TEXT4=compiled JitWidenOps.syncBlock"
                         "-DEXPECT_TEXT5=fallback JitWidenOps.big.*code length"
                         "-DEXPECT_TEXT6=compiled JitWidenOps.main" -P "${CHECK}")
+
+            # The long/double/float channels: constants, wide local loads and
+            # stores, arithmetic, shifts, compares, conversions and lreturn/
+            # dreturn/freturn.  Division, remainder and the float-to-integer
+            # conversions stay delegated (exceptions, Java saturation), so the
+            # methods still compile and must reproduce the interpreter's
+            # results exactly.
+            add_test(NAME llvm_jit_long_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitLongOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=longops a=1551921731095325037 c=115 v=41 d=-4.75 f=-2.75 w=61446340"
+                        "-DEXPECT_TEXT2=longops:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_long_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitLongOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=longops a=1551921731095325037 c=115 v=41 d=-4.75 f=-2.75 w=61446340"
+                        "-DEXPECT_TEXT2=longops:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitLongOps.arith"
+                        "-DEXPECT_TEXT4=compiled JitLongOps.convert"
+                        "-DEXPECT_TEXT5=compiled JitLongOps.doubles"
+                        "-DEXPECT_TEXT6=compiled JitLongOps.floats"
+                        "-DEXPECT_NO_TEXT=fallback JitLongOps" -P "${CHECK}")
 
             # Switch coverage: dense (tableswitch) and sparse (lookupswitch)
             # switches lower to a native LLVM switch, a switch on a loop back
