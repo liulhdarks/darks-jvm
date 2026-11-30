@@ -1,5 +1,6 @@
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -266,7 +267,7 @@ public class CollectionsAdvanced
         eq("math-ceil", (long)Math.ceil(2.1), 3L);
         eq("math-round", Math.round(2.5), 3L);
         eq("math-round-negative", Math.round(-2.5), -2L);
-        eq("math-signum", Math.signum(-3), -1);
+        eq("math-signum", (long)Math.signum(-3), -1L);
         eq("math-toIntExact", Math.toIntExact(2147483647L), 2147483647);
         eq("math-floorDiv", Math.floorDiv(-7, 2), -4);
         eq("math-floorMod", Math.floorMod(-7, 2), 1);
@@ -312,6 +313,18 @@ public class CollectionsAdvanced
         eq("boxed-size", boxed.size(), 2);
     }
 
+    private static void emptyAndSingletonContract()
+    {
+        eq("empty-set-hash", Collections.emptySet().hashCode(), 0);
+        check("empty-set-equals-hashset",
+              Collections.emptySet().equals(new HashSet<Object>()));
+        check("empty-set-equals-empty-set",
+              Collections.emptySet().equals(Collections.EMPTY_SET));
+        check("singleton-set-equals",
+              Collections.singleton("x").equals(
+                  Collections.singleton(new String("x"))));
+    }
+
     public static void main(String[] args)
     {
         mapTests();
@@ -319,6 +332,7 @@ public class CollectionsAdvanced
         stringBuilderTests();
         objectsMathTests();
         boxTests();
+        emptyAndSingletonContract();
         System.out.println("collections checks=" + checks + " failures=" + failures);
         if (failures == 0)
         {

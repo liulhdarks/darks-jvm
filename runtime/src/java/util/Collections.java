@@ -892,6 +892,16 @@ public class Collections
             return new EmptyIterator<E>();
         }
 
+        public boolean equals(Object other)
+        {
+            return other == this || (other instanceof Set && ((Set)other).isEmpty());
+        }
+
+        public int hashCode()
+        {
+            return 0;
+        }
+
         public String toString()
         {
             return "[]";
