@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef DARKS_JVM_HAVE_LLVM
@@ -217,6 +218,15 @@ short S2At(const U1 *codes, int pc)
 	return static_cast<short>(U2At(codes, pc));
 }
 
+int S4At(const U1 *codes, int pc)
+{
+	const unsigned int v = (static_cast<unsigned int>(codes[pc]) << 24) |
+		(static_cast<unsigned int>(codes[pc + 1]) << 16) |
+		(static_cast<unsigned int>(codes[pc + 2]) << 8) |
+		static_cast<unsigned int>(codes[pc + 3]);
+	return static_cast<int>(v);
+}
+
 struct Decoded
 {
 	int pc;
@@ -225,6 +235,9 @@ struct Decoded
 	int a;
 	int b;
 	unsigned char op;
+	// tableswitch/lookupswitch payload: (key, target pc) pairs.
+	std::vector<std::pair<int, int> > cases;
+	int default_target;
 };
 
 // Bytecode length for the opcodes accepted by this tier. Returns -1 for
@@ -284,6 +297,9 @@ int OpLength(unsigned char op)
 	case ldc:
 		return 2;
 
+	case invokedynamic:
+		return 5;
+
 	case monitorenter: case monitorexit:
 	case athrow:
 		return 1;
@@ -300,22 +316,88 @@ int OpLength(unsigned char op)
 	}
 }
 
+// Fills `d` for a tableswitch/lookupswitch at `start`.  Both are padded to a
+// 4-byte boundary relative to the method start and carry signed 4-byte
+// offsets relative to the opcode's own pc.
+bool DecodeSwitch(const U1 *codes, int length, int start, Decoded &d,
+                  std::string &why)
+{
+	const int base = start + 1 + ((4 - ((start + 1) % 4)) % 4);
+	if (base + 8 > length)
+	{
+		why = "truncated switch";
+		return false;
+	}
+	d.default_target = start + S4At(codes, base);
+	if (d.op == tableswitch)
+	{
+		if (base + 12 > length)
+		{
+			why = "truncated tableswitch";
+			return false;
+		}
+		const int low = S4At(codes, base + 4);
+		const int high = S4At(codes, base + 8);
+		const long long count = static_cast<long long>(high) - low + 1;
+		if (count < 0 || count > 0x100000 ||
+		    static_cast<long long>(base) + 12 + 4 * count > length)
+		{
+			why = "bad tableswitch";
+			return false;
+		}
+		for (long long i = 0; i < count; i++)
+		{
+			d.cases.push_back(std::make_pair(
+				static_cast<int>(low + i),
+				start + S4At(codes, base + 12 + 4 * static_cast<int>(i))));
+		}
+		d.next = base + 12 + 4 * static_cast<int>(count);
+		return true;
+	}
+	const int npairs = S4At(codes, base + 4);
+	if (npairs < 0 ||
+	    static_cast<long long>(base) + 8 + 8LL * npairs > length)
+	{
+		why = "bad lookupswitch";
+		return false;
+	}
+	for (int i = 0; i < npairs; i++)
+	{
+		d.cases.push_back(std::make_pair(
+			S4At(codes, base + 8 + 8 * i),
+			start + S4At(codes, base + 12 + 8 * i)));
+	}
+	d.next = base + 8 + 8 * npairs;
+	return true;
+}
+
 bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string &why)
 {
 	int pc = 0;
-	// athrow only enters the subset to complete the implicit handler javac
-	// wraps around a synchronized block (monitorexit + athrow).  Compiling
-	// every method that merely contains a throw would move invoke-heavy
-	// exception paths from the interpreter's inline dispatch into compiled
-	// bodies that call back once per instruction, costing cold-start time
-	// without helping the monitors.
-	bool has_athrow = false;
-	bool has_monitor = false;
 	while (pc < length)
 	{
 		const int start = pc;
 		const unsigned char op = codes[pc];
-		const int len = OpLength(op);
+		Decoded d;
+		d.pc = start;
+		d.next = start;
+		d.target = -1;
+		d.a = 0;
+		d.b = 0;
+		d.op = op;
+		d.default_target = -1;
+		int len;
+		if (op == tableswitch || op == lookupswitch)
+		{
+			if (!DecodeSwitch(codes, length, start, d, why))
+			{
+				return false;
+			}
+			out.push_back(d);
+			pc = d.next;
+			continue;
+		}
+		len = OpLength(op);
 		if (len < 0)
 		{
 			char buf[64];
@@ -328,21 +410,7 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 			why = "truncated bytecode";
 			return false;
 		}
-		if (op == athrow)
-		{
-			has_athrow = true;
-		}
-		else if (op == monitorenter || op == monitorexit)
-		{
-			has_monitor = true;
-		}
-		Decoded d;
-		d.pc = start;
 		d.next = start + len;
-		d.target = -1;
-		d.a = 0;
-		d.b = 0;
-		d.op = op;
 		switch (op)
 		{
 		case bipush:
@@ -385,11 +453,6 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 		}
 		out.push_back(d);
 		pc = d.next;
-	}
-	if (has_athrow && !has_monitor)
-	{
-		why = "athrow without monitor";
-		return false;
 	}
 	return !out.empty();
 }
@@ -844,8 +907,14 @@ private:
 			}
 			return;
 
+		case tableswitch:
+		case lookupswitch:
+			EmitSwitch(d);
+			return;
+
 		case invokespecial: case invokestatic: case invokevirtual:
 		case invokeinterface:
+		case invokedynamic:
 		case getfield: case putfield: case getstatic: case putstatic:
 		case ldc: case ldc_w: case ldc2_w:
 		case checkcast: case instanceof:
@@ -863,10 +932,11 @@ private:
 			return;
 
 		case athrow:
-			// The interpreter's throw handler runs the exception tables; the
-			// body deopts to the handler pc or unwinds.  This is what makes a
-			// method with a synchronized block compilable: javac wraps the
-			// block's implicit handler in monitorexit + athrow.
+			// The interpreter's throw handler runs the exception tables (and
+			// raises NullPointerException for a null reference); the body
+			// deopts to the handler pc or unwinds.  Delegating keeps the
+			// semantics for plain throws and for the implicit handler javac
+			// wraps around a synchronized block (monitorexit + athrow).
 			EmitStep(d);
 			return;
 
@@ -905,9 +975,65 @@ private:
 		EmitHelperTail(d, ev);
 	}
 
-	void EmitMonitor(const Decoded &d)
+	void EmitSwitch(const Decoded &d)
 	{
-		// monitorenter/monitorexit run through a small C++ helper that owns the
+		// Native lowering: one LLVM switch on the popped key.  Forward targets
+		// branch straight to the bytecode block; a target at or before this pc
+		// is a loop back edge and goes through a poll stub so safepoints and
+		// coroutine yields keep firing exactly as they do for compiled loops.
+		const std::string key = PopI32();
+		std::vector<std::pair<int, std::string> > stubs;
+		const std::string default_label =
+			SwitchTargetLabel(d.default_target, d.pc, stubs);
+		out += "  switch i32 " + key + ", label %" + default_label + " [";
+		for (size_t i = 0; i < d.cases.size(); i++)
+		{
+			out += " i32 " + Int(d.cases[i].first) + ", label %" +
+				SwitchTargetLabel(d.cases[i].second, d.pc, stubs);
+		}
+		out += " ]\n";
+		// The switch never falls through, so the poll stubs can be emitted
+		// right here; each ends in a branch or a ret.
+		for (size_t i = 0; i < stubs.size(); i++)
+		{
+			out += stubs[i].second + ":\n";
+			const std::string sp = LoadSp();
+			const std::string ev = Temp();
+			out += "  " + ev + " = call i32 %poll(i8* %frame, i32* %exit_pc, "
+				"i32* %exit_op, i32 " + Int(stubs[i].first) + ", i32 " + sp + ")\n";
+			const std::string cont = Temp();
+			out += "  " + cont + " = icmp eq i32 " + ev + ", " +
+				Int(STATUS_NOOP) + "\n";
+			const std::string event_label = Block("sw_event");
+			out += "  br i1 " + cont + ", label %" + BcLabel(stubs[i].first) +
+				", label %" + event_label + "\n";
+			out += event_label + ":\n";
+			out += "  ret i32 " + ev + "\n";
+		}
+	}
+
+	// Label a switch target branches to, recording a poll stub for back edges.
+	std::string SwitchTargetLabel(int target, int pc,
+	                              std::vector<std::pair<int, std::string> > &stubs)
+	{
+		if (target > pc)
+		{
+			return BcLabel(target);
+		}
+		for (size_t i = 0; i < stubs.size(); i++)
+		{
+			if (stubs[i].first == target)
+			{
+				return stubs[i].second;
+			}
+		}
+		const std::string label = Block("sw_poll");
+		stubs.push_back(std::make_pair(target, label));
+		return label;
+	}
+
+	void EmitMonitor(const Decoded &d)
+	{		// monitorenter/monitorexit run through a small C++ helper that owns the
 		// operand slot bookkeeping and the scheduler monitor calls, so a
 		// synchronized block inside a compiled method no longer round-trips
 		// through the interpreter.  A contended enter parks the coroutine and

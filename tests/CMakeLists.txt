@@ -136,6 +136,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitFieldOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitArrayOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitWidenOps.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/JitSwitchOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/JitMonitorOps.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsAdvanced.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/CollectionsCompat.java"
@@ -604,10 +605,10 @@ if(JAVAC)
                         "-DEXPECT_TEXT5=compiled JitArrayOps.twoD"
                         "-DEXPECT_TEXT6=compiled JitArrayOps.bounds" -P "${CHECK}")
 
-            # athrow is accepted only together with a monitor instruction (it completes
-            # the implicit handler of a synchronized block), so methods that
-            # merely throw keep running interpreted while syncBlock() is
-            # compiled and drives the monitor fast path.  A method above
+            # athrow is delegated to the interpreter's single-step handler, so
+            # thrower()/caught() compile like any other method while keeping
+            # the exception-table semantics.  syncBlock() compiles through the
+            # monitor helper and drives the monitor fast path.  A method above
             # DARKS_JVM_LLVM_JIT_MAX_CODE (2048 by default) stays interpreted,
             # so big() must log a code-length fallback, and an explicit low cap
             # must disable the tier.
@@ -624,10 +625,51 @@ if(JAVAC)
                         "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
                         "-DEXPECT_TEXT=widen counter=28 twice=10 uncaught=1 handler=42 plain=1 big=2034"
                         "-DEXPECT_TEXT2=widen:\ ok"
-                        "-DEXPECT_TEXT3=fallback JitWidenOps.thrower.*athrow without monitor"
+                        "-DEXPECT_TEXT3=compiled JitWidenOps.thrower"
                         "-DEXPECT_TEXT4=compiled JitWidenOps.syncBlock"
                         "-DEXPECT_TEXT5=fallback JitWidenOps.big.*code length"
                         "-DEXPECT_TEXT6=compiled JitWidenOps.main" -P "${CHECK}")
+
+            # Switch coverage: dense (tableswitch) and sparse (lookupswitch)
+            # switches lower to a native LLVM switch, a switch on a loop back
+            # edge keeps its poll stub, a throw out of a compiled switch
+            # deopts to the in-frame handler, and a lambda call site
+            # (invokedynamic) is delegated to the interpreter step.
+            add_test(NAME llvm_jit_switch_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitSwitchOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=switch d=12 s=5 l=23 t=93 lam=15"
+                        "-DEXPECT_TEXT2=switch:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_switch_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitSwitchOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=switch d=12 s=5 l=23 t=93 lam=15"
+                        "-DEXPECT_TEXT2=switch:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitSwitchOps.dense"
+                        "-DEXPECT_TEXT4=compiled JitSwitchOps.sparse"
+                        "-DEXPECT_TEXT5=compiled JitSwitchOps.loopSwitch"
+                        "-DEXPECT_TEXT6=compiled JitSwitchOps.throwSwitch"
+                        "-DEXPECT_TEXT7=compiled JitSwitchOps.main" -P "${CHECK}")
+
+            # String concat (invokedynamic, StringConcatFactory) compiles
+            # through the single-step delegation under a release-11 class.
+            add_test(NAME llvm_jit_concat_off
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitConcatOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=0"
+                        "-DEXPECT_TEXT=v=4 sq=16"
+                        "-DEXPECT_TEXT2=concat:\ ok" -P "${CHECK}")
+
+            add_test(NAME llvm_jit_concat_on
+                COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                        "-DARGS=-cp;${CLASSES_DIR};JitConcatOps" -DEXPECT_RC=0
+                        "-DENV_VARS=DARKS_JVM_LLVM_JIT=1;DARKS_JVM_LLVM_JIT_THRESHOLD=1;DARKS_JVM_LLVM_JIT_MIN_WORK=0;DARKS_JVM_LLVM_JIT_VERBOSE=1"
+                        "-DEXPECT_TEXT=v=4 sq=16"
+                        "-DEXPECT_TEXT2=concat:\ ok"
+                        "-DEXPECT_TEXT3=compiled JitConcatOps.build" -P "${CHECK}")
 
             # Monitor path: monitorenter/monitorexit run through a C++ helper in
             # compiled code, so contention parking, recursion, the null-receiver

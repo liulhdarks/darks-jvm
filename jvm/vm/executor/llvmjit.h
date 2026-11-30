@@ -14,10 +14,11 @@
 // instruction, so virtual dispatch, native callees, synchronization, class
 // initialisation, GC barriers and exception-table unwinding keep their usual
 // semantics.  monitorenter/monitorexit run through a dedicated C++ helper on
-// the frame's operand slots, and athrow is accepted only in methods that also
-// contain a monitor (javac's implicit handler for a synchronized block).
-// Everything else keeps using the interpreter or the lightweight threaded
-// tier.  The generated body reads and writes the frame's existing local and
+// the frame's operand slots, athrow and invokedynamic are delegated to the
+// interpreter's single-step handler, and tableswitch/lookupswitch lower to a
+// native LLVM switch whose back edges keep their loop polls.  Everything else
+// keeps using the interpreter or the lightweight threaded tier.  The generated
+// body reads and writes the frame's existing local and
 // operand slot arrays, so the conservative GC root scan, safepoints and the
 // exception tables keep working unchanged, and the body can be re-entered at
 // any bytecode boundary after a call, yield or caught exception.

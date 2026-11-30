@@ -1,9 +1,9 @@
-// athrow stays outside the compiled subset unless the method also contains a
-// monitor, where it completes the implicit handler of a synchronized block.
-// So thrower()/caught() keep running interpreted, while syncBlock() is compiled
-// through the monitor helper and must keep the interpreter's semantics.  The
-// size cap keeps oversized methods interpreted too, so big() must report a
-// code-length fallback and still run.
+// athrow is delegated to the interpreter's single-step handler, so
+// thrower()/caught() compile like any other method while keeping the
+// exception-table semantics (in-frame catch deopts to the handler pc, no
+// handler unwinds).  syncBlock() compiles through the monitor helper and must
+// keep the interpreter's semantics.  The size cap keeps oversized methods
+// interpreted too, so big() must report a code-length fallback and still run.
 public class JitWidenOps {
     static final Object LOCK = new Object();
     static int counter;
