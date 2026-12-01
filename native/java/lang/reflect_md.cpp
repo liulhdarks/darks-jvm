@@ -502,7 +502,10 @@ jobject ClassArrayFromExceptionAttribute(JNIEnv *env, lpMethod method)
 }
 
 // Converts an exception raised by a reflected call into
-// InvocationTargetException, matching the JDK contract.
+// InvocationTargetException, matching the JDK contract.  The target is not
+// printed: the wrapper (or its cause) reaches the Java caller, which usually
+// catches it - petclinic's Spring Data named-query fallback raised four
+// "Exception in thread \"main\"" lines per boot from this path alone.
 jobject WrapInvocationTarget(JNIEnv *env, LPOBJECT_REF target)
 {
 	if (!target)
@@ -510,7 +513,6 @@ jobject WrapInvocationTarget(JNIEnv *env, LPOBJECT_REF target)
 		return NULL;
 	}
 	GCRootScope root(VMContext::object_heap, &target);
-	PrintUncaughtException(target);
 	VMContext::SetPendingException(NULL);
 	lpClass wrapper_class = JniFindClass(env,
 		"java/lang/reflect/InvocationTargetException");
