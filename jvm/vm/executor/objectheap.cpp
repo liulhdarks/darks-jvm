@@ -372,6 +372,26 @@ void ObjectHeap::ConfigureFromEnvironment()
 	{
 		base_threshold = initial_heap_bytes;
 	}
+	// With an explicit -Xmx, pace collections against a quarter of it (at
+	// most 512 MiB) instead of only -Xms: startup heaps churn mostly
+	// short-lived objects and re-sweeping them every few hundred MiB is pure
+	// concurrent-mark/sweep overhead (petclinic: 89 cycles, 0.17 s STW,
+	// 5.0 s mark + 12.4 s sweep at the -Xms pace) that buys nothing while the
+	// heap is still building; pacing at -Xmx/4 cut petclinic's READY time by
+	// 7.5% at +0.5 GiB peak RSS.  Only a requested maximum scales because
+	// the default ergonomics (physical/4) would silently inflate small runs.
+	if (!threshold_overridden && requested_max_heap != 0)
+	{
+		size_t scaled = max_heap_bytes / 4;
+		if (scaled > 512ULL * 1024 * 1024)
+		{
+			scaled = 512ULL * 1024 * 1024;
+		}
+		if (scaled > base_threshold)
+		{
+			base_threshold = scaled;
+		}
+	}
 	threshold = base_threshold;
 
 	// The reference index is maintained incrementally by default; "full"
