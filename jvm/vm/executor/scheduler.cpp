@@ -511,6 +511,11 @@ struct Scheduler::Impl
 	bool diag_exit_on_starvation;
 	int64_t diag_starvation_ns;
 	int64_t diag_confirm_ns;
+	// Worst ready-queue wait observed when a coroutine was actually claimed,
+	// between two watchdog samples.  Queue scans can miss a wait that starts
+	// and ends inside the sampling interval; this records it at dispatch time.
+	int64_t diag_peak_wait_ns;
+	uint64_t diag_peak_wait_id;
 	std::atomic<int64_t> diag_next_ns;
 	std::string diag_pending_sig;
 	int64_t diag_pending_since_ns;
@@ -536,6 +541,8 @@ struct Scheduler::Impl
 		diag_exit_on_starvation = true;
 		diag_starvation_ns = 1000 * 1000000LL;
 		diag_confirm_ns = 150 * 1000000LL;
+		diag_peak_wait_ns = 0;
+		diag_peak_wait_id = 0;
 		diag_next_ns.store(0, std::memory_order_relaxed);
 		diag_pending_since_ns = 0;
 		monitor_barges = 0;
@@ -973,6 +980,15 @@ bool Scheduler::TakeReady(int worker_index, lpCoroutine &co)
 		else
 		{
 			dq.pop_back();
+		}
+		if (impl->diag_starvation && c->ready_since_ns > 0)
+		{
+			int64_t waited = NowNs() - c->ready_since_ns;
+			if (waited > impl->diag_peak_wait_ns)
+			{
+				impl->diag_peak_wait_ns = waited;
+				impl->diag_peak_wait_id = c->id;
+			}
 		}
 		c->queued = false;
 		c->ready_since_ns = 0;
@@ -3449,6 +3465,10 @@ void Scheduler::MaybeRunDiagnostics(bool idle)
 
 	if (impl->diag_starvation)
 	{
+		int64_t peak_wait = impl->diag_peak_wait_ns;
+		uint64_t peak_id = impl->diag_peak_wait_id;
+		impl->diag_peak_wait_ns = 0;
+		impl->diag_peak_wait_id = 0;
 		int starved = 0;
 		int64_t worst_wait = 0;
 		lpCoroutine worst = NULL;
@@ -3474,17 +3494,22 @@ void Scheduler::MaybeRunDiagnostics(bool idle)
 				}
 			}
 		}
-		if (starved > 0)
+		if (starved > 0 || peak_wait > impl->diag_starvation_ns)
 		{
-			std::string name = worst ? DiagThreadName(worst->thread_ref) : "<unknown>";
-			char buf[420];
+			std::string name = worst ? DiagThreadName(worst->thread_ref) : "<already dispatched>";
+			uint64_t worst_id = worst ? worst->id : peak_id;
+			int64_t reported_wait = worst_wait > 0 ? worst_wait : peak_wait;
+			char buf[480];
 			snprintf(buf, sizeof(buf),
 			         "darks-jvm: starvation detected: %d runnable coroutine(s) waited "
-			         "longer than %lld ms in the ready queue (worst #%llu \"%s\" %lld ms)\n"
+			         "longer than %lld ms in the ready queue (worst #%llu \"%s\" %lld ms, "
+			         "peak dispatch wait %lld ms on #%llu)\n"
 			         "  monitor barging events=%llu\n",
 			         starved, static_cast<long long>(impl->diag_starvation_ns / 1000000LL),
-			         static_cast<unsigned long long>(worst ? worst->id : 0), name.c_str(),
-			         static_cast<long long>(worst_wait / 1000000LL),
+			         static_cast<unsigned long long>(worst_id), name.c_str(),
+			         static_cast<long long>(reported_wait / 1000000LL),
+			         static_cast<long long>(peak_wait / 1000000LL),
+			         static_cast<unsigned long long>(peak_id),
 			         static_cast<unsigned long long>(impl->monitor_barges));
 			bool logging_only = !impl->diag_exit_on_starvation;
 			ReportStarvationAndExit(std::string(buf), logging_only);
