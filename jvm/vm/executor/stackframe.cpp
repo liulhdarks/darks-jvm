@@ -336,6 +336,14 @@ bool FindClassOrError(lpClassLoader loader, const char *name, lpClass &out,
                       const char *error_class = "java/lang/NoClassDefFoundError",
                       bool initialize = true);
 
+// Resolves the class named by a CONSTANT_Class entry.  The Class* is cached on
+// the entry because new, checkcast, instanceof, ldc of a class literal,
+// multianewarray and invokedynamic otherwise repeat the whole lookup (string
+// build plus class-map scan under VMLock) on every execution.
+bool ResolveClassConstant(lpClassLoader loader, ClassConstant *cc, lpClass &out,
+                          bool initialize, bool may_park = false,
+                          const char *error_class = "java/lang/NoClassDefFoundError");
+
 bool ResolveInstanceField(lpClassLoader loader, FieldRefConstant *frc, lpField &field)
 {
 	field = frc->resolved_field.load(std::memory_order_acquire);
@@ -344,7 +352,7 @@ bool ResolveInstanceField(lpClassLoader loader, FieldRefConstant *frc, lpField &
 		return true;
 	}
 	lpClass target = NULL;
-	if (!FindClassOrError(loader, frc->clazz ? frc->clazz->GetName() : NULL, target))
+	if (!ResolveClassConstant(loader, frc->clazz, target, true))
 	{
 		return false;
 	}
@@ -384,8 +392,7 @@ bool ResolveStaticField(lpClassLoader loader, FieldRefConstant *frc,
 	// coroutine instead of pinning its carrier inside ClassLoader::FindClass:
 	// a nested Class::initialize() there started a nested scheduler loop that a
 	// single carrier could never leave once another coroutine also parked.
-	if (!FindClassOrError(loader, frc->clazz ? frc->clazz->GetName() : NULL,
-	                      target, "java/lang/NoClassDefFoundError", false))
+	if (!ResolveClassConstant(loader, frc->clazz, target, false))
 	{
 		return false;
 	}
@@ -481,6 +488,58 @@ bool FindClassOrError(lpClassLoader loader, const char *name, lpClass &out,
 	{
 		VMContext::pending_exception = CreateJavaException(error_class, name);
 	}
+	return false;
+}
+
+// Resolution of a CONSTANT_Class entry, cached on the entry.  The cache only
+// stores successful resolutions: a failed lookup is retried on every use so
+// the original NoClassDefFoundError behaviour is preserved, and initialize()
+// still runs on every use so JVMS 5.5 active-use semantics are unchanged.
+bool ResolveClassConstant(lpClassLoader loader, ClassConstant *cc, lpClass &out,
+                          bool initialize, bool may_park, const char *error_class)
+{
+	out = NULL;
+	if (!cc || !cc->utf8 || !cc->utf8->bytes)
+	{
+		VMContext::pending_exception = CreateJavaException(
+			error_class, "null class name");
+		return false;
+	}
+	out = cc->resolved_class.load(std::memory_order_acquire);
+	if (!out)
+	{
+		if (!FindClassOrError(loader, cc->utf8->bytes, out, error_class, false))
+		{
+			return false;
+		}
+		cc->resolved_class.store(out, std::memory_order_release);
+	}
+	if (!initialize)
+	{
+		return true;
+	}
+	try
+	{
+		if (out->initialize(true, may_park))
+		{
+			return true;
+		}
+	}
+	catch (VMException *error)
+	{
+		delete error;
+	}
+	catch (...)
+	{
+	}
+	// may_park turned a pending initialisation into a coroutine park: the
+	// instruction must return EN_YIELD and retry instead of reporting an error.
+	ThreadStack *current = Scheduler::CurrentStack();
+	if ((current && current->class_init_parked) || VMContext::pending_exception)
+	{
+		return false;
+	}
+	VMContext::pending_exception = CreateJavaException(error_class, cc->utf8->bytes);
 	return false;
 }
 
@@ -3066,8 +3125,7 @@ next_instruction:
 				lpClassConstant cc = (lpClassConstant)clazz->const_pool->GetConstant(u2);
 				lpClass target = NULL;
 				if (cc && cc->utf8 &&
-				    !FindClassOrError(class_loader, cc->utf8->bytes, target,
-				                      "java/lang/NoClassDefFoundError"))
+				    !ResolveClassConstant(class_loader, cc, target, true))
 				{
 					return ExceptionEvent();
 				}
@@ -3092,8 +3150,7 @@ VMContext::pending_exception = CreateJavaException(
 			lpClassConstant cc = (lpClassConstant)clazz->const_pool->GetConstant(u2);
 			lpClass target = NULL;
 			if (cc && cc->utf8 &&
-			    !FindClassOrError(class_loader, cc->utf8->bytes, target,
-			                      "java/lang/NoClassDefFoundError"))
+			    !ResolveClassConstant(class_loader, cc, target, true))
 			{
 				return ExceptionEvent();
 			}
@@ -3399,15 +3456,11 @@ bool StackFrame::LoadConstant(int index, Slot &slot)
 			// java.lang.Class mirror of the referenced type.
 			ClassConstant *cc = (ClassConstant*)ct;
 			lpClass target = NULL;
-			// Load without initialising: the loader's own initialize() call
-			// cannot park a coroutine, so the may_park-aware call below would
-			// never be reached while another thread runs the <clinit>.
-			if (!FindClassOrError(class_loader, cc->GetName(), target,
-			                      "java/lang/NoClassDefFoundError", false) || !target)
-			{
-				return false;
-			}
-			if (!target->initialize(true, true))
+			// Initialisation may park the coroutine instead of pinning its
+			// carrier inside the class loader; ldc retries the instruction
+			// after the park, so the mirror is only built once the class is
+			// initialised.
+			if (!ResolveClassConstant(class_loader, cc, target, true, true) || !target)
 			{
 				return false;
 			}
@@ -3483,7 +3536,7 @@ bool StackFrame::ExecuteNewObject(U2 index)
 		return false;
 	}
 	lpClass target = NULL;
-	if (!FindClassOrError(class_loader, cc->utf8->bytes, target))
+	if (!ResolveClassConstant(class_loader, cc, target, true))
 	{
 		return false;
 	}
@@ -3773,7 +3826,7 @@ bool StackFrame::ExecuteInvokeDynamic(U2 index)
 			return false;
 		}
 		lpClass impl_class = NULL;
-		if (!FindClassOrError(class_loader, impl_ref->clazz->utf8->bytes, impl_class) || !impl_class)
+		if (!ResolveClassConstant(class_loader, impl_ref->clazz, impl_class, true) || !impl_class)
 		{
 			return false;
 		}
@@ -4127,7 +4180,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	lpClass clazz = (method && method->clazz) ? method->clazz : NULL;
 	if (!method)
 	{
-		if (!FindClassOrError(class_loader, method_ref->clazz->GetName(), clazz))
+		if (!ResolveClassConstant(class_loader, method_ref->clazz, clazz, true))
 		{
 			return false;
 		}
@@ -6195,7 +6248,7 @@ bool StackFrame::ExecuteNewMultiArray(U2 index, int count)
 		return false;
 	}
 	lpClass array_class = NULL;
-	if (!FindClassOrError(class_loader, cc->utf8->bytes, array_class))
+	if (!ResolveClassConstant(class_loader, cc, array_class, true))
 	{
 		return false;
 	}

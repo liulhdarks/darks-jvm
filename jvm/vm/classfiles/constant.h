@@ -191,10 +191,19 @@ public:
 
 	Utf8Constant *utf8;
 
+	// Resolution cache filled by the interpreter.  The value is a pointer to
+	// the loader-owned Class metadata, not a GC heap reference: classes stay
+	// in the loader's class map for the lifetime of the process, so the cache
+	// needs no write barrier and is never invalidated by a collection.
+	// Concurrent first uses may resolve twice; the stored pointer is the same
+	// class either way.
+	mutable std::atomic<Class*> resolved_class;
+
 public:
 	ClassConstant() : Constant(CLASS_CONSTANT, (LPSTR)"Class")
 	{
 		utf8 = NULL;
+		resolved_class.store(NULL);
 	}
 
 	void Parse(BytesInputStream *bis);
