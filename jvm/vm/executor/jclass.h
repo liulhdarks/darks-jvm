@@ -8,7 +8,9 @@
 #include "vm/executor/descriptor.h"
 #include "vm/classfiles/classloader.h"
 #include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 using namespace std;
 
 class JVM_API Class : public CommonAttributes
@@ -54,13 +56,25 @@ public:
 	// internal names declared by a NestMembers attribute.
 	string nest_host;
 	vector<string> nest_members;
-	// Set once <clinit> has run (or when the class has none); guards against
-	// repeated initialisation from JNI GetStaticMethodID/GetStaticFieldID.
-	bool initialized_state;
-	// Set when <clinit> or the initialization of a superclass terminated
-	// abruptly.  JVMS 5.5 keeps the class in the erroneous state forever:
-	// later active uses throw NoClassDefFoundError instead of retrying <clinit>.
-	bool initialization_failed;
+	// JVMS 5.5 initialization state.  The claiming thread publishes
+	// CLASS_INITIALIZING (with its token in initialization_owner) before it
+	// runs <clinit>; other threads park until the state becomes CLASS_INITIALIZED
+	// or CLASS_ERRONEOUS.  An erroneous class never retries <clinit>.
+	enum InitializationState
+	{
+		CLASS_UNINITIALIZED = 0,
+		CLASS_INITIALIZING,
+		CLASS_INITIALIZED,
+		CLASS_ERRONEOUS
+	};
+	std::atomic<int> initialization_state;
+	// Identity of the thread running <clinit>: (coroutine id << 1) | 1, or an
+	// OS thread hash with the low bit clear when no coroutine is attached.
+	// Used to recognize a recursive initialization request by the same thread.
+	std::atomic<uint64_t> initialization_owner;
+	// Waits by non-coroutine threads (JNI embedding) for the state transition.
+	std::mutex initialization_wait_mutex;
+	std::condition_variable initialization_wait_cv;
 
 	// Instance field layout: instance fields of the superclass chain occupy
 	// slots [0, instance_field_total).  Fields declared by this class start at
@@ -80,7 +94,16 @@ public:
 public:
 
 	bool LoadSuperClass();
-	bool initialize(bool load_super = true);
+	// may_park lets getstatic/putstatic/ldc park (and retry the bytecode)
+	// instead of blocking the carrier inside initialize().  Other callers keep
+	// the blocking form.
+	bool initialize(bool load_super = true, bool may_park = false);
+	// A synthetic class (annotation proxy) is created fully formed and has no
+	// <clinit>; mark it initialized so active uses do not re-run resolution.
+	void MarkInitialized()
+	{
+		initialization_state.store(CLASS_INITIALIZED, std::memory_order_release);
+	}
 	bool FindMethod(LPSTR method_name, lpMethod& method);
 	bool FindMethodByParams(LPCSTR name, LPCSTR params, lpMethod& method);
 

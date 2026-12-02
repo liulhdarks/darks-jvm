@@ -40,6 +40,7 @@ enum CoroutineState
 	CO_MONITOR,      // waiting to enter a monitor
 	CO_WAITING,      // Object.wait
 	CO_JOINING,      // Thread.join
+	CO_CLASSINIT,    // waiting for another thread's <clinit> (JVMS 5.5)
 	CO_TERMINATED
 };
 
@@ -97,6 +98,8 @@ struct Coroutine
 	// Set while an OS worker owns (is executing) this coroutine; claimed with
 	// a CAS so two workers can never run the same Java thread concurrently.
 	std::atomic<bool> busy;
+	// Worker index that performed the claim, for thread-dump forensics.
+	std::atomic<int> busy_by;
 	bool entered;
 	bool finished;
 	bool pin_main;
@@ -121,6 +124,7 @@ enum CoroutineWaitKind
 	CO_WAIT_OBJECT,        // Object.wait() without a timeout
 	CO_WAIT_CHANNEL_SEND,  // parked in darks.concurrent.Channel.send
 	CO_WAIT_CHANNEL_RECV,  // parked in darks.concurrent.Channel.receive
+	CO_WAIT_CLASSINIT,     // blocked behind another thread's <clinit>
 	CO_WAIT_TIMED          // sleep / timed join / timed wait
 };
 
@@ -186,6 +190,17 @@ public:
 	// runs other ready coroutines until the current one is runnable again.
 	// Returns false when the scheduler stopped or the coroutine terminated.
 	bool AwaitCurrentResume(ThreadStack *ts);
+	// Parks the current coroutine until its <clinit> no longer runs on another
+	// thread (JVMS 5.5).  The caller must hand the VM lock back before the
+	// call, exactly like any other park inside a guarded interpreter frame.
+	bool WaitClassInitialization(lpClass clazz);
+	// Non-blocking variant used from the interpreter: registers the coroutine
+	// as a waiter and leaves it in CO_CLASSINIT so the instruction can return
+	// EN_YIELD and free its carrier.  Returns false when the class already
+	// left the initializing state and the caller should simply re-check.
+	bool ParkClassInitialization(lpClass clazz);
+	// Wakes every coroutine parked in WaitClassInitialization for clazz.
+	void NotifyClassInitialization(lpClass clazz);
 	// Finishes the stop-the-world handshake begun by PollSafepoint.
 	bool CompleteSafepoint();
 
@@ -281,6 +296,24 @@ private:
 	Scheduler &operator=(const Scheduler &);
 
 	void WorkerMain(int index);
+	// A carrier that parks inside a nested C++ invocation registers here so a
+	// replacement worker keeps the dispatch pool at its configured size.
+	void EnterPinnedCarrier();
+	void LeavePinnedCarrier();
+	void SpawnReplacementWorkerLocked();
+	// True when nested invocations pin a carrier and a replacement keeps the
+	// dispatch pool whole (M:N mode).  In that mode a parked coroutine's own
+	// carrier is always reachable, so a monitor handoff may be delivered while
+	// the resumer is still unwinding its park.
+	bool DedicatedCarriers() const;
+	// The top-level main coroutine normally belongs to the embedder's
+	// RunMain stack.  When that stack is pinned inside a nested invocation,
+	// any free carrier may resume it instead; deterministic mode keeps the
+	// single ordered dispatcher and never hands main to another carrier.
+	bool MainDispatchable() const;
+	// Claims the main coroutine for a carrier other than RunMain, dropping any
+	// queue entry left by a wakeup.  Caller holds the scheduler lock.
+	bool TryClaimMain(lpCoroutine co);
 	void RunOne(lpCoroutine co);
 	void FinishCoroutine(lpCoroutine co, bool uncaught);
 	void PumpMain(lpCoroutine main_co, bool yield_to_others = false);
@@ -307,6 +340,15 @@ private:
 	// ownership, otherwise every monitorenter waiter is only made runnable and
 	// the monitor stays free.  Caller holds the scheduler lock.
 	void GiveUpMonitor(Monitor *mon, LPOBJECT_REF obj, lpClass cls);
+	// Gives a free monitor to co, which is either a notified Object.wait()
+	// resumer or (from AwaitCurrentResume) this carrier's own parked host.
+	// Removes co from the entry queue and makes it runnable.  Caller holds the
+	// scheduler lock.
+	void GrantMonitor(Monitor *mon, lpCoroutine co, LPOBJECT_REF obj, lpClass cls);
+	// Makes every monitorenter waiter in mon->entry runnable again; wait
+	// resumers stay queued for their own carrier (or for a later handoff).
+	// Caller holds the scheduler lock.
+	void WakeMonitorEntryWaiters(Monitor *mon);
 	void ReapTimers();
 	void WaitForWork(int64_t timeout_ns);
 	int64_t NextDeadline() const;

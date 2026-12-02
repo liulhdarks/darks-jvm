@@ -6,8 +6,12 @@
 #include "scheduler.h"
 #include "threadstack.h"
 #include "context.h"
+#include "vmmutex.h"
+#include <chrono>
+#include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include "utils/DebugUtils.h"
 
 #include <set>
@@ -32,8 +36,8 @@ Class::Class()
 	super_class = NULL;
 	component_class = NULL;
 	array_element_type.store(0);
-	initialized_state = false;
-	initialization_failed = false;
+	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
+	initialization_owner.store(0, std::memory_order_relaxed);
 	inner_classes = NULL;
 	bootstrap_methods = NULL;
 	major_version = 0;
@@ -63,8 +67,8 @@ Class::Class(ClassType class_type)
 	super_class = NULL;
 	component_class = NULL;
 	array_element_type.store(0);
-	initialized_state = false;
-	initialization_failed = false;
+	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
+	initialization_owner.store(0, std::memory_order_relaxed);
 	inner_classes = NULL;
 	bootstrap_methods = NULL;
 	major_version = 0;
@@ -164,34 +168,159 @@ Class::~Class()
 	super_class = NULL;
 }
 
-bool Class::initialize(bool load_super)
+namespace {
+
+// JVMS 5.5 identifies the initializing thread only to recognize a recursive
+// request.  A coroutine id survives migration between carriers while <clinit>
+// is parked; a bare OS thread hashes its id instead (low bit clear).
+uint64_t CurrentInitializationToken()
 {
-	if (initialized_state)
+	lpCoroutine co = Scheduler::CurrentJavaThread();
+	if (co)
 	{
-		if (initialization_failed)
+		return (co->id << 1) | 1;
+	}
+	std::hash<std::thread::id> hasher;
+	uint64_t token = static_cast<uint64_t>(hasher(std::this_thread::get_id()));
+	return token << 1;
+}
+
+void RaiseNoClassDefFoundError(lpClass clazz)
+{
+	if (VMContext::pending_exception)
+	{
+		return;
+	}
+	std::string binary = clazz->thisClass && clazz->thisClass->GetName()
+		? clazz->thisClass->GetName() : "?";
+	for (size_t i = 0; i < binary.size(); i++)
+	{
+		if (binary[i] == '/')
 		{
-			if (!VMContext::pending_exception)
-			{
-				std::string binary = thisClass && thisClass->GetName()
-					? thisClass->GetName() : "?";
-				for (size_t i = 0; i < binary.size(); i++)
-				{
-					if (binary[i] == '/')
-					{
-						binary[i] = '.';
-					}
-				}
-				std::string message = "Could not initialize class ";
-				message += binary;
-				VMContext::pending_exception = CreateJavaException(
-					"java/lang/NoClassDefFoundError", message.c_str());
-			}
+			binary[i] = '.';
+		}
+	}
+	std::string message = "Could not initialize class ";
+	message += binary;
+	VMContext::pending_exception = CreateJavaException(
+		"java/lang/NoClassDefFoundError", message.c_str());
+}
+
+// Park until another thread's <clinit> finishes, handing the VM lock back
+// while blocked so the initialiser can run on any carrier.
+bool WaitForOtherInitializer(lpClass clazz)
+{
+	ThreadStack *active = DarksVM_ActiveThreadStack();
+	ThreadStack *current = Scheduler::CurrentStack();
+	if (current && current == active && Scheduler::Current())
+	{
+		VMLockSuspension suspension = VMLockSuspend();
+		bool resumed = Scheduler::Instance().WaitClassInitialization(clazz);
+		VMLockResume(suspension);
+		return resumed;
+	}
+	// No coroutine to park (JNI embedder or nested executor): block this OS
+	// thread, but release the VM lock so the initialiser can make progress.
+	VMLockSuspension suspension = VMLockSuspend();
+	std::unique_lock<std::mutex> lk(clazz->initialization_wait_mutex);
+	clazz->initialization_wait_cv.wait_for(lk, std::chrono::milliseconds(10),
+		[clazz] {
+			return clazz->initialization_state.load(std::memory_order_acquire) !=
+			       Class::CLASS_INITIALIZING;
+		});
+	lk.unlock();
+	VMLockResume(suspension);
+	return true;
+}
+
+// Interpreter-side park: leave the coroutine in CO_CLASSINIT and let the
+// instruction return EN_YIELD, so its carrier is freed instead of being
+// pinned inside initialize().  The caller retries the bytecode after wakeup.
+bool TryParkOnInitializer(lpClass clazz)
+{
+	ThreadStack *active = DarksVM_ActiveThreadStack();
+	ThreadStack *current = Scheduler::CurrentStack();
+	if (!current || current != active || !Scheduler::Current())
+	{
+		return false;
+	}
+	if (!Scheduler::Instance().ParkClassInitialization(clazz))
+	{
+		return false;
+	}
+	current->class_init_parked = true;
+	return true;
+}
+
+void FinishInitialization(lpClass clazz, bool ok)
+{
+	clazz->initialization_owner.store(0, std::memory_order_relaxed);
+	// Publish the terminal state before waking anyone: a waiter that misses
+	// the wakeup re-checks the state and leaves instead of parking forever,
+	// and an erroneous class stays erroneous for every later active use.
+	clazz->initialization_state.store(
+		ok ? Class::CLASS_INITIALIZED : Class::CLASS_ERRONEOUS,
+		std::memory_order_release);
+	clazz->initialization_wait_cv.notify_all();
+	Scheduler::Instance().NotifyClassInitialization(clazz);
+}
+
+} // namespace
+
+bool Class::initialize(bool load_super, bool may_park)
+{
+	for (;;)
+	{
+		int state = initialization_state.load(std::memory_order_acquire);
+		if (state == CLASS_INITIALIZED)
+		{
+			return true;
+		}
+		if (state == CLASS_ERRONEOUS)
+		{
+			RaiseNoClassDefFoundError(this);
 			return false;
 		}
-		return true;
+		if (state == CLASS_INITIALIZING)
+		{
+			// JVMS 5.5 step 1: initialization already in progress by this very
+			// thread is a recursive request; release and complete normally.
+			if (initialization_owner.load(std::memory_order_relaxed) ==
+			    CurrentInitializationToken())
+			{
+				return true;
+			}
+			// Step 2: block until the other thread publishes INITIALIZED or
+			// ERRONEOUS, then re-examine the state.  From getstatic/putstatic
+			// we only park the coroutine and let the instruction yield and
+			// retry, so the carrier stays available for the initialiser.
+			if (may_park && TryParkOnInitializer(this))
+			{
+				return false;
+			}
+			if (!WaitForOtherInitializer(this))
+			{
+				return false;
+			}
+			continue;
+		}
+		// Step 3: claim the class under the transition mutex so the owner
+		// token is visible to everyone that observes CLASS_INITIALIZING.
+		{
+			std::lock_guard<std::mutex> lk(initialization_wait_mutex);
+			if (initialization_state.load(std::memory_order_acquire) !=
+			    CLASS_UNINITIALIZED)
+			{
+				continue;
+			}
+			initialization_owner.store(CurrentInitializationToken(),
+			                           std::memory_order_relaxed);
+			initialization_state.store(CLASS_INITIALIZING,
+			                           std::memory_order_release);
+		}
+		break;
 	}
-	initialized_state = true;
-	initialization_failed = false;
+
 	if (load_super && !LoadSuperClass())
 	{
 		// The superclass failed to initialize.  Its exception (JVMS 5.5: the
@@ -199,11 +328,12 @@ bool Class::initialize(bool load_super)
 		// NoClassDefFoundError for an already erroneous superclass) is already
 		// pending; this class is erroneous as well and its own <clinit> does
 		// not run.
-		initialization_failed = true;
+		FinishInitialization(this, false);
 		return false;
 	}
 	if (!clinitMethod)
 	{
+		FinishInitialization(this, true);
 		return true;
 	}
 	// Run <clinit> on the requesting thread's coroutine when one is executing
@@ -231,7 +361,7 @@ bool Class::initialize(bool load_super)
 		catch (...)
 		{
 			delete exec;
-			initialization_failed = true;
+			FinishInitialization(this, false);
 			throw;
 		}
 		delete exec;
@@ -239,7 +369,6 @@ bool Class::initialize(bool load_super)
 	LPOBJECT_REF thrown = VMContext::pending_exception;
 	if (thrown)
 	{
-		initialization_failed = true;
 		// Errors thrown by <clinit> propagate unchanged; every other Throwable
 		// is wrapped in ExceptionInInitializerError with the throwable as cause
 		// (JVMS 5.5, second bullet of step 11).  The throwable stays reachable
@@ -267,8 +396,10 @@ bool Class::initialize(bool load_super)
 				VMContext::pending_exception = wrapper;
 			}
 		}
+		FinishInitialization(this, false);
 		return false;
 	}
+	FinishInitialization(this, true);
 	return true;
 }
 

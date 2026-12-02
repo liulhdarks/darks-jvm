@@ -91,6 +91,10 @@ public:
 	// EN_EXCEPTION so the caller unwinds.
 	EventNotify ExceptionEvent();
 
+	// True when the last operation parked this coroutine on another thread's
+	// <clinit>.  Rewinds pc so the instruction is retried after resume.
+	bool ClassInitParked();
+
 	// Exceptions created by VM code bypass Throwable's constructor; fill the
 	// stackTrace field from the live frames once, at the throw site.
 	void AttachStackTrace(LPOBJECT_REF exception_ref);

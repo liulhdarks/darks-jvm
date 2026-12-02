@@ -333,7 +333,8 @@ int AnalyzeInline(lpMethod method, int &cp_index)
 // pending NoClassDefFoundError instead of letting the C++ exception escape
 // (which would abort the process with the generic VM error code).
 bool FindClassOrError(lpClassLoader loader, const char *name, lpClass &out,
-                      const char *error_class = "java/lang/NoClassDefFoundError");
+                      const char *error_class = "java/lang/NoClassDefFoundError",
+                      bool initialize = true);
 
 bool ResolveInstanceField(lpClassLoader loader, FieldRefConstant *frc, lpField &field)
 {
@@ -378,7 +379,13 @@ bool ResolveStaticField(lpClassLoader loader, FieldRefConstant *frc,
 		return true;
 	}
 	lpClass target = NULL;
-	if (!FindClassOrError(loader, frc->clazz ? frc->clazz->GetName() : NULL, target))
+	// Resolve the field's class without initialising it here.  Initialisation
+	// belongs to the getstatic/putstatic path below, which can park the
+	// coroutine instead of pinning its carrier inside ClassLoader::FindClass:
+	// a nested Class::initialize() there started a nested scheduler loop that a
+	// single carrier could never leave once another coroutine also parked.
+	if (!FindClassOrError(loader, frc->clazz ? frc->clazz->GetName() : NULL,
+	                      target, "java/lang/NoClassDefFoundError", false))
 	{
 		return false;
 	}
@@ -415,7 +422,7 @@ bool ResolveStaticField(lpClassLoader loader, FieldRefConstant *frc,
 			bool initialized = false;
 			try
 			{
-				initialized = declaring->initialize();
+				initialized = declaring->initialize(true, true);
 			}
 			catch (VMException *error)
 			{
@@ -444,7 +451,7 @@ bool ResolveStaticField(lpClassLoader loader, FieldRefConstant *frc,
 }
 
 bool FindClassOrError(lpClassLoader loader, const char *name, lpClass &out,
-                      const char *error_class)
+                      const char *error_class, bool initialize)
 {
 	out = NULL;
 	if (!loader || !name)
@@ -455,7 +462,7 @@ bool FindClassOrError(lpClassLoader loader, const char *name, lpClass &out,
 	}
 	try
 	{
-		if (loader->FindClass(name, out) && out)
+		if (loader->FindClass(name, out, initialize) && out)
 		{
 			return true;
 		}
@@ -821,6 +828,10 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 		case ldc_w:
 			if (!LoadConstant(insn.a, s1))
 			{
+				if (ClassInitParked())
+				{
+					return EN_YIELD;
+				}
 				return ExceptionEvent();
 			}
 			op_stack->push(s1);
@@ -1463,12 +1474,20 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 		case getstatic:
 			if (!GetStatic(static_cast<U2>(insn.a)))
 			{
+				if (ClassInitParked())
+				{
+					return EN_YIELD;
+				}
 				return ExceptionEvent();
 			}
 			break;
 		case putstatic:
 			if (!PutStatic(static_cast<U2>(insn.a)))
 			{
+				if (ClassInitParked())
+				{
+					return EN_YIELD;
+				}
 				return ExceptionEvent();
 			}
 			break;
@@ -1911,6 +1930,10 @@ next_instruction:
 	case ldc: //Push item from constant pool 			
 		if (!LoadConstant(codes[pc++], s1))
 		{
+			if (ClassInitParked())
+			{
+				return EN_YIELD;
+			}
 			return ExceptionEvent();
 		}
 		op_stack->push(s1);
@@ -1919,6 +1942,10 @@ next_instruction:
 	case ldc_w: // Push item from constant pool (wide index)
 		if (!LoadConstant(ReadU2(), s1))
 		{
+			if (ClassInitParked())
+			{
+				return EN_YIELD;
+			}
 			return ExceptionEvent();
 		}
 		op_stack->push(s1);
@@ -2966,6 +2993,10 @@ next_instruction:
 		index = ReadU2();
 		if (!GetStatic(index))
 		{
+			if (ClassInitParked())
+			{
+				return EN_YIELD;
+			}
 			return ExceptionEvent();
 		}
 		break;
@@ -2973,6 +3004,10 @@ next_instruction:
 		index = ReadU2();
 		if (!PutStatic(index))
 		{
+			if (ClassInitParked())
+			{
+				return EN_YIELD;
+			}
 			return ExceptionEvent();
 		}
 		break;
@@ -3211,6 +3246,17 @@ void StackFrame::AttachStackTrace(LPOBJECT_REF exception_ref)
 	                               trace_slot, true);
 }
 
+bool StackFrame::ClassInitParked()
+{
+	if (!thread_stack || !thread_stack->class_init_parked)
+	{
+		return false;
+	}
+	thread_stack->class_init_parked = false;
+	pc = last_pc;
+	return true;
+}
+
 EventNotify StackFrame::ExceptionEvent()
 {
 	if (VMContext::pending_exception)
@@ -3353,11 +3399,18 @@ bool StackFrame::LoadConstant(int index, Slot &slot)
 			// java.lang.Class mirror of the referenced type.
 			ClassConstant *cc = (ClassConstant*)ct;
 			lpClass target = NULL;
-			if (!FindClassOrError(class_loader, cc->GetName(), target) || !target)
+			// Load without initialising: the loader's own initialize() call
+			// cannot park a coroutine, so the may_park-aware call below would
+			// never be reached while another thread runs the <clinit>.
+			if (!FindClassOrError(class_loader, cc->GetName(), target,
+			                      "java/lang/NoClassDefFoundError", false) || !target)
 			{
 				return false;
 			}
-			target->initialize();
+			if (!target->initialize(true, true))
+			{
+				return false;
+			}
 			jobject mirror = JniClassMirror(reinterpret_cast<jclass>(target));
 			if (!mirror)
 			{

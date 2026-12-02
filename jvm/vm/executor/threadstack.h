@@ -38,6 +38,9 @@ public:
 	size_t unwind_stop_depth;
 	// Set while a blocking native (sleep/wait/join) suspended the coroutine.
 	bool yield_pending;
+	// Set when getstatic/putstatic parked this coroutine on another thread's
+	// <clinit>; the instruction handler must retry the bytecode after resume.
+	bool class_init_parked;
 	// Exception to raise at the next interpreter instruction (interrupt).
 	LPOBJECT_REF injected_exception;
 	// Interpreter poll counters (safepoints and cooperative preemption).
@@ -55,6 +58,7 @@ public:
 		has_return = false;
 		unwind_stop_depth = 0;
 		yield_pending = false;
+		class_init_parked = false;
 		injected_exception = NULL;
 		safepoint_countdown = 512;
 		fairness_countdown = 32768;

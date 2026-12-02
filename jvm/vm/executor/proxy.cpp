@@ -218,7 +218,7 @@ lpClass DarksVM_FindProxyClass(const std::vector<std::string> &interfaces,
 	// ACC_PUBLIC | ACC_FINAL
 	synth->accFlag = 0x0001 | 0x0010;
 	synth->major_version = 52;
-	synth->initialized_state = true;
+	synth->MarkInitialized();
 	if (loader)
 	{
 		loader->StoreClass(synth);

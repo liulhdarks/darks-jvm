@@ -96,11 +96,60 @@ struct WorkerInfo
 		in_native = false;
 		waiting_lock = false;
 		index = 0;
+		phase = 0;
+		host_id = 0;
+		guest_id = 0;
+		for (int i = 0; i < 32; i++)
+		{
+			chain[i] = 0;
+		}
+		chain_depth = 0;
 	}
 	std::atomic<bool> at_safepoint;
 	std::atomic<bool> in_native;
 	std::atomic<bool> waiting_lock;
+	std::atomic<int> phase;         // 0 idle, 1 dispatch, 2 RunOne, 3 nested wait
+	std::atomic<uint64_t> host_id;  // coroutine whose nested awaiter we service
+	std::atomic<uint64_t> guest_id; // coroutine currently inside RunOne
+	// Coroutines whose RunOne frames are stacked on this carrier (outermost
+	// first).  A nested awaiter adds the guest it dispatches, so a cycle that
+	// depends on an ancestor is visible in the dump.
+	std::atomic<uint64_t> chain[32];
+	std::atomic<int> chain_depth;
 	int index;
+};
+
+// Records the coroutine currently executed by this carrier for the thread dump.
+struct CarrierChainGuard
+{
+	CarrierChainGuard(WorkerInfo *w, uint64_t id) : worker(w)
+	{
+		if (worker)
+		{
+			int depth = worker->chain_depth.load(std::memory_order_relaxed);
+			if (depth >= 0 && depth < 32)
+			{
+				worker->chain[depth].store(id, std::memory_order_relaxed);
+				worker->chain_depth.store(depth + 1, std::memory_order_relaxed);
+			}
+			else
+			{
+				worker = NULL;
+			}
+		}
+	}
+	~CarrierChainGuard()
+	{
+		if (worker)
+		{
+			int depth = worker->chain_depth.load(std::memory_order_relaxed);
+			if (depth > 0)
+			{
+				worker->chain_depth.store(depth - 1, std::memory_order_relaxed);
+			}
+		}
+	}
+	WorkerInfo *worker;
 };
 
 // Structured concurrency registry: one entry per open StructuredTaskScope.
@@ -279,6 +328,7 @@ const char *DiagStateName(int state)
 	case CO_MONITOR: return "BLOCKED";
 	case CO_WAITING: return "WAITING";
 	case CO_JOINING: return "WAITING_JOIN";
+	case CO_CLASSINIT: return "BLOCKED";
 	case CO_TERMINATED: return "TERMINATED";
 	default: return "UNKNOWN";
 	}
@@ -474,7 +524,16 @@ struct Scheduler::Impl
 	// the scheduler state (a worker still parked on cv/m would otherwise
 	// touch freed memory).
 	int spawned;
-
+	// A coroutine that parks inside a nested C++ invocation (reflection, JNI or
+	// <clinit>) keeps its carrier's native stack pinned: the carrier cannot
+	// return to the dispatch loop until that invocation unwinds.  Rather than
+	// running other coroutines on top of the pinned stack (a guest may then
+	// block on a lock held by the pinned host, which no carrier can release),
+	// the carrier dedicates itself to that one coroutine and a replacement
+	// worker keeps the dispatch pool at `mp` free carriers.
+	int free_workers;   // carriers currently in the dispatch loop
+	int pinned_workers; // carriers dedicated to a nested invocation
+	int next_worker_index;
 	std::vector<std::deque<lpCoroutine> > queues;
 	std::vector<WorkerInfo *> workers;
 
@@ -490,6 +549,9 @@ struct Scheduler::Impl
 	std::multimap<int64_t, lpCoroutine> timers;
 	std::map<LPOBJECT_REF, Monitor *> monitors;
 	std::map<lpClass, Monitor *> class_monitors;
+	// Coroutines parked on another thread's <clinit>, keyed by the class whose
+	// initialization they await (JVMS 5.5 step 2).
+	std::map<lpClass, std::vector<lpCoroutine> > class_init_waiters;
 	std::map<LPOBJECT_REF, lpCoroutine> by_thread;
 	std::map<LPOBJECT_REF, ScopeInfo *> scopes;
 
@@ -527,6 +589,9 @@ struct Scheduler::Impl
 		initialized = false;
 		registered = 0;
 		spawned = 0;
+		free_workers = 0;
+		pinned_workers = 0;
+		next_worker_index = 0;
 		main_co = NULL;
 		stw_active = false;
 		stw_depth = 0;
@@ -575,6 +640,7 @@ Coroutine::Coroutine()
 	pinning_warned = false;
 	monitor_granted = false;
 	busy.store(false);
+	busy_by.store(-1);
 	entered = false;
 	finished = false;
 	pin_main = false;
@@ -619,6 +685,7 @@ void Scheduler::Initialize()
 	mp = impl->deterministic ? 1 : EnvParallelism();
 	impl->queues.resize(static_cast<size_t>(mp));
 	impl->workers.assign(static_cast<size_t>(mp), static_cast<WorkerInfo *>(NULL));
+	impl->next_worker_index = mp;
 	impl->running = true;
 	impl->initialized = true;
 
@@ -683,6 +750,7 @@ void Scheduler::AttachMain(ThreadStack *ts)
 		std::lock_guard<std::recursive_mutex> lk(impl->m);
 		impl->workers[0] = w;
 		impl->registered++;
+		impl->free_workers++;
 		impl->main_co = co;
 		impl->live.push_back(co);
 	}
@@ -722,6 +790,7 @@ void Scheduler::DetachMain()
 		{
 			impl->workers[0] = NULL;
 			impl->registered--;
+			impl->free_workers--;
 		}
 		impl->live.erase(std::remove(impl->live.begin(), impl->live.end(), co),
 		                 impl->live.end());
@@ -849,6 +918,13 @@ void Scheduler::Enqueue(lpCoroutine co, int hint)
 	{
 		co->state = CO_READY;
 		co->ready_since_ns = NowNs();
+		// The embedder stack may be pinned in a nested invocation; make main
+		// claimable by any carrier so it is not stranded on that stack.
+		if (MainDispatchable() && !co->queued)
+		{
+			co->queued = true;
+			PushReady(co, 0);
+		}
 		impl->cv.notify_all();
 		return;
 	}
@@ -926,20 +1002,19 @@ bool Scheduler::TakeReady(int worker_index, lpCoroutine &co)
 	}
 	if (impl->deterministic)
 	{
-		while (!impl->ready.empty())
+		for (std::multimap<ReadyKey, lpCoroutine>::iterator it = impl->ready.begin();
+		     it != impl->ready.end(); ++it)
 		{
-			std::multimap<ReadyKey, lpCoroutine>::iterator it = impl->ready.begin();
 			lpCoroutine c = it->second;
-			impl->ready.erase(it);
 			bool expected = false;
 			if (!c->busy.compare_exchange_strong(expected, true))
 			{
-				// Another worker still owns the coroutine (it may be
-				// unwinding RunOne after a handoff pushed this entry).
-				// Leave the entry in place; its owner will either consume it
-				// or the park path will drop it.
+				// Another nesting level still owns the coroutine.  Keep its
+				// entry and look at the runnable entries behind it.
 				continue;
 			}
+			impl->ready.erase(it);
+			c->busy_by.store(worker_index);
 			c->queued = false;
 			co = c;
 			DarksDeterministic::Instance().Event('S', c->id, 0);
@@ -957,43 +1032,39 @@ bool Scheduler::TakeReady(int worker_index, lpCoroutine &co)
 	{
 		int j = (idx + k) % n;
 		std::deque<lpCoroutine> &dq = impl->queues[static_cast<size_t>(j)];
-		if (dq.empty())
-		{
-			continue;
-		}
 		// Prefer the local queue's front; steal from another worker's back.
-		lpCoroutine c = (k == 0) ? dq.front() : dq.back();
 		// A coroutine may have been made runnable (monitor handoff, interrupt,
-		// yield) while its previous worker is still unwinding RunOne.  Claim it
-		// atomically so two OS threads never execute the same Java thread.
-		bool expected = false;
-		if (!c->busy.compare_exchange_strong(expected, true))
+		// yield) while its previous worker is still unwinding RunOne.  Such an
+		// entry cannot be dispatched by anyone else yet, but the entries behind
+		// it can: skip busy entries instead of abandoning the whole queue, or a
+		// single pinned entry at the probed end starves everything behind it.
+		for (size_t t = 0; t < dq.size(); t++)
 		{
-			// A handoff may have pushed this entry while the previous worker
-			// is still unwinding RunOne; leave it for the next attempt.
-			continue;
-		}
-		if (k == 0)
-		{
-			dq.pop_front();
-		}
-		else
-		{
-			dq.pop_back();
-		}
-		if (impl->diag_starvation && c->ready_since_ns > 0)
-		{
-			int64_t waited = NowNs() - c->ready_since_ns;
-			if (waited > impl->diag_peak_wait_ns)
+			size_t pos = (k == 0) ? t : dq.size() - 1 - t;
+			lpCoroutine c = dq[pos];
+			// Claim atomically so two OS threads never execute the same Java
+			// thread.
+			bool expected = false;
+			if (!c->busy.compare_exchange_strong(expected, true))
 			{
-				impl->diag_peak_wait_ns = waited;
-				impl->diag_peak_wait_id = c->id;
+				continue;
 			}
+			dq.erase(dq.begin() + static_cast<std::ptrdiff_t>(pos));
+			c->busy_by.store(worker_index);
+			if (impl->diag_starvation && c->ready_since_ns > 0)
+			{
+				int64_t waited = NowNs() - c->ready_since_ns;
+				if (waited > impl->diag_peak_wait_ns)
+				{
+					impl->diag_peak_wait_ns = waited;
+					impl->diag_peak_wait_id = c->id;
+				}
+			}
+			c->queued = false;
+			c->ready_since_ns = 0;
+			co = c;
+			return true;
 		}
-		c->queued = false;
-		c->ready_since_ns = 0;
-		co = c;
-		return true;
 	}
 	return false;
 }
@@ -1059,20 +1130,24 @@ void Scheduler::ReapTimers()
 				mon->waiters.erase(std::remove(mon->waiters.begin(), mon->waiters.end(), co),
 				                   mon->waiters.end());
 				co->resume_from_wait = true;
-				mon->entry.push_back(co);
+				if (std::find(mon->entry.begin(), mon->entry.end(), co) == mon->entry.end())
+				{
+					mon->entry.push_back(co);
+				}
 				if (!mon->owner)
 				{
-					// grant immediately
-					lpCoroutine next = mon->entry.front();
-					mon->entry.erase(mon->entry.begin());
-					mon->owner = next;
-					RecordMonitorGrant(next, co->block_obj, NULL);
-					mon->count = next->resume_from_wait ? next->saved_count : 1;
-					// A wait-resumer has no monitorenter left to retry, so it
-					// must not skip the recursion count on its next entry.
-					next->monitor_granted = !next->resume_from_wait;
-					next->resume_from_wait = false;
-					Enqueue(next, static_cast<int>(next->id));
+					if (DedicatedCarriers() || !co->busy.load())
+					{
+						GrantMonitor(mon, co, co->block_obj, NULL);
+					}
+					else
+					{
+						// The timed-out resumer is pinned in a nested
+						// invocation; its own carrier will take the free
+						// monitor in AwaitCurrentResume.  Let monitorenter
+						// waiters make progress in the meantime.
+						WakeMonitorEntryWaiters(mon);
+					}
 				}
 			}
 			else
@@ -1357,6 +1432,56 @@ bool Scheduler::MonitorEnterClass(StackFrame *frame, lpClass clazz)
 	return false;
 }
 
+void Scheduler::GrantMonitor(Monitor *mon, lpCoroutine co, LPOBJECT_REF obj, lpClass cls)
+{
+	if (!mon || !co)
+	{
+		return;
+	}
+	std::vector<lpCoroutine>::iterator it =
+		std::find(mon->entry.begin(), mon->entry.end(), co);
+	if (it != mon->entry.end())
+	{
+		mon->entry.erase(it);
+	}
+	mon->owner = co;
+	RecordMonitorGrant(co, obj, cls);
+	mon->count = co->saved_count;
+	if (mon->count < 1)
+	{
+		mon->count = 1;
+	}
+	co->monitor_granted = false;
+	co->resume_from_wait = false;
+	co->block_obj = NULL;
+	co->block_class = NULL;
+	Enqueue(co, static_cast<int>(co->id));
+}
+
+void Scheduler::WakeMonitorEntryWaiters(Monitor *mon)
+{
+	if (!mon)
+	{
+		return;
+	}
+	for (std::vector<lpCoroutine>::iterator it = mon->entry.begin();
+	     it != mon->entry.end();)
+	{
+		lpCoroutine co = *it;
+		if (!co || co->state != CO_MONITOR)
+		{
+			// A wait resumer cannot retry a monitorenter; it stays queued and
+			// is granted by its own carrier or by the next release.
+			++it;
+			continue;
+		}
+		co->block_obj = NULL;
+		co->block_class = NULL;
+		Enqueue(co, static_cast<int>(co->id));
+		it = mon->entry.erase(it);
+	}
+}
+
 void Scheduler::GiveUpMonitor(Monitor *mon, LPOBJECT_REF obj, lpClass cls)
 {
 	if (!mon || mon->entry.empty())
@@ -1365,27 +1490,21 @@ void Scheduler::GiveUpMonitor(Monitor *mon, LPOBJECT_REF obj, lpClass cls)
 	}
 	// An Object.wait() resumer returns past the wait call and expects the
 	// monitor and its saved recursion count to be held already, so it cannot
-	// retry a monitorenter.
+	// retry a monitorenter.  Handing it the monitor while it is still busy
+	// (parked inside a nested invocation whose carrier is executing other
+	// Java frames) took the monitor away from the only contenders that could
+	// run: the resumer could not resume until those frames finished, and they
+	// were waiting for this very monitor.  Grant only to a resumer that can
+	// be dispatched now; otherwise leave it queued.
+	bool dedicated = DedicatedCarriers();
 	for (size_t i = 0; i < mon->entry.size(); i++)
 	{
 		lpCoroutine co = mon->entry[i];
-		if (!co || !co->resume_from_wait)
+		if (!co || !co->resume_from_wait || (!dedicated && co->busy.load()))
 		{
 			continue;
 		}
-		mon->entry.erase(mon->entry.begin() + i);
-		mon->owner = co;
-		RecordMonitorGrant(co, obj, cls);
-		mon->count = co->saved_count;
-		if (mon->count < 1)
-		{
-			mon->count = 1;
-		}
-		co->monitor_granted = false;
-		co->resume_from_wait = false;
-		co->block_obj = NULL;
-		co->block_class = NULL;
-		Enqueue(co, static_cast<int>(co->id));
+		GrantMonitor(mon, co, obj, cls);
 		return;
 	}
 	// Handing ownership to a parked coroutine only works once its own awaiter
@@ -1393,19 +1512,7 @@ void Scheduler::GiveUpMonitor(Monitor *mon, LPOBJECT_REF obj, lpClass cls)
 	// very monitor, which leaves the handoff undeliverable and the VM stuck.
 	// Wake every monitorenter waiter instead and leave the monitor free, so
 	// the first awaiter that regains control retries the enter and acquires it.
-	std::vector<lpCoroutine> waiters;
-	waiters.swap(mon->entry);
-	for (size_t i = 0; i < waiters.size(); i++)
-	{
-		lpCoroutine co = waiters[i];
-		if (!co || co->state != CO_MONITOR)
-		{
-			continue;
-		}
-		co->block_obj = NULL;
-		co->block_class = NULL;
-		Enqueue(co, static_cast<int>(co->id));
-	}
+	WakeMonitorEntryWaiters(mon);
 }
 
 void Scheduler::MonitorExit(LPOBJECT_REF obj)
@@ -1677,8 +1784,27 @@ bool Scheduler::AwaitCurrentResume(ThreadStack *ts)
 	{
 		return false;
 	}
+	// A coroutine parked inside a nested C++ invocation (reflection, JNI or
+	// <clinit>) keeps this native stack pinned until the invocation unwinds.
+	// Dispatching other coroutines on top of it can deadlock: a guest may
+	// block on a lock held by the pinned host, and only this stack could run
+	// the host to release it.  With more than one carrier, dedicate this one
+	// to co and let a replacement worker keep the dispatch pool at `mp`.
+	// Deterministic mode keeps the single dispatcher and pumps as before so
+	// its event order stays reproducible.
+	bool pinned = DedicatedCarriers();
+	if (pinned)
+	{
+		EnterPinnedCarrier();
+	}
 	for (;;)
 	{
+		if (t_worker)
+		{
+			t_worker->phase = 3;
+			t_worker->host_id = co->id;
+			t_worker->guest_id = 0;
+		}
 		if (g_thread_dump_request.exchange(false))
 		{
 			DumpThreads();
@@ -1688,7 +1814,46 @@ bool Scheduler::AwaitCurrentResume(ThreadStack *ts)
 			std::unique_lock<std::recursive_mutex> lk(impl->m);
 			if (!impl->running)
 			{
+				lk.unlock();
+				if (pinned)
+				{
+					LeavePinnedCarrier();
+				}
 				return false;
+			}
+			// A notified Object.wait() resumer needs the monitor back before
+			// the suspended wait() call can return.  If the monitor was left
+			// free because the resumer was busy (GiveUpMonitor refuses to hand
+			// ownership to a pinned coroutine), claim it here: this carrier is
+			// about to run co itself, so the handoff is deliverable now even
+			// though co->busy is still set.
+			if (co->state == CO_WAITING && co->resume_from_wait)
+			{
+				Monitor *wmon = NULL;
+				if (co->block_class)
+				{
+					std::map<lpClass, Monitor *>::iterator mi =
+						impl->class_monitors.find(co->block_class);
+					if (mi != impl->class_monitors.end())
+					{
+						wmon = mi->second;
+					}
+				}
+				else if (co->block_obj)
+				{
+					std::map<LPOBJECT_REF, Monitor *>::iterator mi =
+						impl->monitors.find(co->block_obj);
+					if (mi != impl->monitors.end())
+					{
+						wmon = mi->second;
+					}
+				}
+				if (wmon && !wmon->owner &&
+				    std::find(wmon->entry.begin(), wmon->entry.end(), co) !=
+					    wmon->entry.end())
+				{
+					GrantMonitor(wmon, co, co->block_obj, co->block_class);
+				}
 			}
 			if (co->state == CO_READY || co->state == CO_RUNNING)
 			{
@@ -1704,14 +1869,45 @@ bool Scheduler::AwaitCurrentResume(ThreadStack *ts)
 					co->ts->injected_exception = co->injected;
 					co->injected = NULL;
 				}
+				lk.unlock();
+				if (pinned)
+				{
+					LeavePinnedCarrier();
+				}
 				return true;
 			}
 			if (co->state == CO_TERMINATED || co->finished)
 			{
+				lk.unlock();
+				if (pinned)
+				{
+					LeavePinnedCarrier();
+				}
 				return false;
 			}
 			ReapTimers();
-			if (!TakeReady(0, next))
+			if (pinned)
+			{
+				// Dedicated carrier: only co may run here.  Guests execute on
+				// the replacement workers, so nothing is stacked above co and
+				// its own resumption stays reachable.
+				if (t_worker)
+				{
+					t_worker->at_safepoint = true;
+					impl->stw_cv.notify_all();
+				}
+				impl->cv.wait_for(lk, std::chrono::milliseconds(1));
+				while (impl->stw_active && impl->running)
+				{
+					impl->stw_cv.wait_for(lk, std::chrono::milliseconds(2));
+				}
+				if (t_worker)
+				{
+					t_worker->at_safepoint = false;
+				}
+				continue;
+			}
+			if (!TakeReady(t_worker ? t_worker->index : 0, next))
 			{
 				next = NULL;
 				if (AdvanceVirtualTimeLocked())
@@ -1783,6 +1979,96 @@ bool Scheduler::AwaitCurrentResume(ThreadStack *ts)
 			}
 		}
 		RunOne(next);
+	}
+}
+
+bool Scheduler::ParkClassInitialization(lpClass clazz)
+{
+	lpCoroutine co = Current();
+	if (!co || !impl || !clazz)
+	{
+		return false;
+	}
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	if (!impl->running || co->state == CO_TERMINATED || co->finished)
+	{
+		return false;
+	}
+	// Register before the caller re-checks the class state.  The thread
+	// finishing <clinit> stores the new state first and then takes this
+	// lock to wake us, so either the re-check observes the final state or
+	// the wakeup below finds the registration.
+	if (clazz->initialization_state.load(std::memory_order_acquire) !=
+	    Class::CLASS_INITIALIZING)
+	{
+		return false;
+	}
+	ForgetReady(co);
+	co->state = CO_CLASSINIT;
+	co->block_obj = NULL;
+	co->block_class = clazz;
+	impl->class_init_waiters[clazz].push_back(co);
+	return true;
+}
+
+bool Scheduler::WaitClassInitialization(lpClass clazz)
+{
+	lpCoroutine co = Current();
+	if (!co || !impl || !co->ts || !clazz)
+	{
+		return false;
+	}
+	if (!ParkClassInitialization(clazz))
+	{
+		return true;
+	}
+	bool resumed = AwaitCurrentResume(co->ts);
+	{
+		std::lock_guard<std::recursive_mutex> lk(impl->m);
+		std::map<lpClass, std::vector<lpCoroutine> >::iterator it =
+			impl->class_init_waiters.find(clazz);
+		if (it != impl->class_init_waiters.end())
+		{
+			std::vector<lpCoroutine> &waiters = it->second;
+			waiters.erase(std::remove(waiters.begin(), waiters.end(), co), waiters.end());
+			if (waiters.empty())
+			{
+				impl->class_init_waiters.erase(it);
+			}
+		}
+		co->block_class = NULL;
+	}
+	return resumed;
+}
+
+void Scheduler::NotifyClassInitialization(lpClass clazz)
+{
+	if (!impl || !clazz)
+	{
+		return;
+	}
+	std::vector<lpCoroutine> waiters;
+	{
+		std::lock_guard<std::recursive_mutex> lk(impl->m);
+		std::map<lpClass, std::vector<lpCoroutine> >::iterator it =
+			impl->class_init_waiters.find(clazz);
+		if (it == impl->class_init_waiters.end())
+		{
+			return;
+		}
+		waiters.swap(it->second);
+		impl->class_init_waiters.erase(it);
+	}
+	for (size_t i = 0; i < waiters.size(); i++)
+	{
+		lpCoroutine co = waiters[i];
+		if (!co)
+		{
+			continue;
+		}
+		co->block_obj = NULL;
+		co->block_class = NULL;
+		Enqueue(co, static_cast<int>(co->id));
 	}
 }
 
@@ -2026,6 +2312,11 @@ void Scheduler::WakeJoiners(lpCoroutine co)
 			joiner->ready_since_ns = NowNs();
 			if (joiner->pin_main)
 			{
+				if (MainDispatchable() && !joiner->queued)
+				{
+					joiner->queued = true;
+					PushReady(joiner, 0);
+				}
 				impl->cv.notify_all();
 			}
 			else if (!joiner->queued)
@@ -2274,6 +2565,11 @@ void Scheduler::InterruptThread(LPOBJECT_REF thread_obj)
 		co->ready_since_ns = NowNs();
 		if (co->pin_main)
 		{
+			if (MainDispatchable() && !co->queued)
+			{
+				co->queued = true;
+				PushReady(co, 0);
+			}
 			impl->cv.notify_all();
 		}
 		else if (!co->queued)
@@ -2295,26 +2591,24 @@ void Scheduler::InterruptThread(LPOBJECT_REF thread_obj)
 			co->resume_from_wait = true;
 			co->throw_on_resume = true;
 			co->injected = exc;
-			mon->entry.push_back(co);
+			if (std::find(mon->entry.begin(), mon->entry.end(), co) == mon->entry.end())
+			{
+				mon->entry.push_back(co);
+			}
 			if (!mon->owner)
 			{
 				// Nobody else holds the monitor, so grant it now; otherwise the
-				// interrupted waiter would sit in the entry queue forever.
-				lpCoroutine next = mon->entry.front();
-				mon->entry.erase(mon->entry.begin());
-				mon->owner = next;
-				RecordMonitorGrant(next, co->block_obj, NULL);
-				mon->count = next->resume_from_wait ? next->saved_count : 1;
-				if (mon->count < 1)
+				// interrupted waiter would sit in the entry queue forever.  A
+				// pinned waiter is left for its own carrier instead of taking
+				// the monitor away from runnable contenders.
+				if (DedicatedCarriers() || !co->busy.load())
 				{
-					mon->count = 1;
+					GrantMonitor(mon, co, co->block_obj, NULL);
 				}
-				next->monitor_granted = !next->resume_from_wait;
-				next->resume_from_wait = false;
-				next->block_obj = NULL;
-				next->block_class = NULL;
-				next->state = CO_READY;
-				Enqueue(next, static_cast<int>(next->id));
+				else
+				{
+					WakeMonitorEntryWaiters(mon);
+				}
 			}
 		}
 	}
@@ -2404,11 +2698,18 @@ void Scheduler::RunOne(lpCoroutine co)
 	{
 		return;
 	}
+	CarrierChainGuard chain_guard(t_worker, co->id);
 	// Dispatch-latency samples are taken here so the starvation watchdog sees
 	// ready-queue waits even when the scheduler never goes idle.
 	MaybeRunDiagnostics(false);
 	lpCoroutine prev = t_co;
 	lpCoroutine prev_owner = t_owner;
+	if (t_worker)
+	{
+		t_worker->phase = 2;
+		t_worker->guest_id = co->id;
+		t_worker->host_id = 0;
+	}
 	t_co = co;
 	t_owner = co;
 	co->carrier_id = t_worker ? t_worker->index : -1;
@@ -2445,14 +2746,20 @@ void Scheduler::RunOne(lpCoroutine co)
 			// The callee returned EN_YIELD without parking (defensive).
 			co->state = CO_READY;
 			co->ready_since_ns = NowNs();
-			if (!co->queued && !co->pin_main)
+			if (!co->queued && (!co->pin_main || MainDispatchable()))
 			{
+				co->queued = true;
 				PushReady(co, static_cast<size_t>(co->id));
 				impl->cv.notify_one();
 			}
 		}
 		co->busy.store(false);
 		co->carrier_id = -1;
+		if (t_worker)
+		{
+			t_worker->phase = 1;
+			t_worker->guest_id = 0;
+		}
 		return;
 	}
 	if (ev == EN_SAFEPOINT)
@@ -2478,17 +2785,28 @@ void Scheduler::RunOne(lpCoroutine co)
 		{
 			co->state = CO_READY;
 			co->ready_since_ns = NowNs();
-			if (!co->queued && !co->pin_main)
+			if (!co->queued && (!co->pin_main || MainDispatchable()))
 			{
+				co->queued = true;
 				PushReady(co, static_cast<size_t>(co->id));
 				impl->cv.notify_one();
 			}
 		}
 		co->busy.store(false);
 		co->carrier_id = -1;
+		if (t_worker)
+		{
+			t_worker->phase = 1;
+			t_worker->guest_id = 0;
+		}
 		return;
 	}
 	FinishCoroutine(co, ev == EN_EXCEPTION);
+	if (t_worker)
+	{
+		t_worker->phase = 1;
+		t_worker->guest_id = 0;
+	}
 }
 
 void Scheduler::FinishCoroutine(lpCoroutine co, bool)
@@ -2549,6 +2867,21 @@ void Scheduler::FinishCoroutine(lpCoroutine co, bool)
 				std::remove(mon->waiters.begin(), mon->waiters.end(), co),
 				mon->waiters.end());
 		}
+		for (std::map<lpClass, std::vector<lpCoroutine> >::iterator wi =
+		         impl->class_init_waiters.begin();
+		     wi != impl->class_init_waiters.end();)
+		{
+			std::vector<lpCoroutine> &waiters = wi->second;
+			waiters.erase(std::remove(waiters.begin(), waiters.end(), co), waiters.end());
+			if (waiters.empty())
+			{
+				wi = impl->class_init_waiters.erase(wi);
+			}
+			else
+			{
+				++wi;
+			}
+		}
 		co->state = CO_TERMINATED;
 		co->finished = true;
 		co->deadline_ns = 0;
@@ -2589,8 +2922,20 @@ void Scheduler::FinishCoroutine(lpCoroutine co, bool)
 		t_co = co;
 		co->ts->ReleaseMonitors();
 		t_co = saved;
-		delete co->ts;
-		co->ts = NULL;
+		if (!co->pin_main)
+		{
+			delete co->ts;
+			co->ts = NULL;
+		}
+	}
+	if (co->pin_main)
+	{
+		// Main ran on a worker while the embedder's RunMain stack was pinned.
+		// That stack still owns the ThreadStack and the coroutine: RunMain
+		// observes TERMINATED and DetachMain frees them.
+		co->busy.store(false);
+		impl->cv.notify_all();
+		return;
 	}
 	RemoveCoroutineRoots(co);
 	delete co;
@@ -2616,22 +2961,44 @@ void Scheduler::PumpMain(lpCoroutine main_co, bool yield_to_others)
 			// first; without this a yielding main loop would starve them.
 			if (!yield_to_others && main_co->state == CO_READY)
 			{
-				main_co->state = CO_RUNNING;
-				t_co = main_co;
-				t_owner = main_co;
-				DarksDeterministic::Instance().Event('S', main_co->id, 1);
-				return;
-			}
-			ReapTimers();
-			if (!TakeReady(0, co))
-			{
-				if (main_co->state == CO_READY)
+				if (MainDispatchable())
+				{
+					if (TryClaimMain(main_co))
+					{
+						DarksDeterministic::Instance().Event('S', main_co->id, 1);
+						return;
+					}
+				}
+				else
 				{
 					main_co->state = CO_RUNNING;
 					t_co = main_co;
 					t_owner = main_co;
 					DarksDeterministic::Instance().Event('S', main_co->id, 1);
 					return;
+				}
+			}
+			ReapTimers();
+			if (!TakeReady(0, co))
+			{
+				if (main_co->state == CO_READY)
+				{
+					if (MainDispatchable())
+					{
+						if (TryClaimMain(main_co))
+						{
+							DarksDeterministic::Instance().Event('S', main_co->id, 1);
+							return;
+						}
+					}
+					else
+					{
+						main_co->state = CO_RUNNING;
+						t_co = main_co;
+						t_owner = main_co;
+						DarksDeterministic::Instance().Event('S', main_co->id, 1);
+						return;
+					}
 				}
 				// Nothing runnable: in deterministic mode the virtual clock
 				// jumps to the next timer instead of sleeping on the wall
@@ -2658,11 +3025,22 @@ void Scheduler::PumpMain(lpCoroutine main_co, bool yield_to_others)
 			{
 				if (main_co->state == CO_READY)
 				{
-					main_co->state = CO_RUNNING;
-					t_co = main_co;
-					t_owner = main_co;
-					DarksDeterministic::Instance().Event('S', main_co->id, 1);
-					return;
+					if (MainDispatchable())
+					{
+						if (TryClaimMain(main_co))
+						{
+							DarksDeterministic::Instance().Event('S', main_co->id, 1);
+							return;
+						}
+					}
+					else
+					{
+						main_co->state = CO_RUNNING;
+						t_co = main_co;
+						t_owner = main_co;
+						DarksDeterministic::Instance().Event('S', main_co->id, 1);
+						return;
+					}
 				}
 				if (AdvanceVirtualTimeLocked())
 				{
@@ -2739,6 +3117,7 @@ EventNotify Scheduler::RunMain(ThreadStack *ts, lpClass clazz, lpMethod method,
 	t_co = co;
 	t_owner = co;
 	co->carrier_id = t_worker ? t_worker->index : -1;
+	co->busy.store(true);
 	{
 		std::lock_guard<std::recursive_mutex> lk(impl->m);
 		co->state = CO_RUNNING;
@@ -2777,15 +3156,26 @@ EventNotify Scheduler::RunMain(ThreadStack *ts, lpClass clazz, lpMethod method,
 		{
 			bool plain_yield = false;
 			{
+				std::lock_guard<std::recursive_mutex> lk(impl->m);
 				// A plain yield (Thread.yield / fairness preemption) leaves the
 				// state as CO_RUNNING; mark the main coroutine runnable and let
 				// another ready coroutine run before resuming it.
-				std::lock_guard<std::recursive_mutex> lk(impl->m);
 				if (co->state == CO_RUNNING)
 				{
 					co->state = CO_READY;
+					co->ready_since_ns = NowNs();
 					plain_yield = true;
 				}
+				// Publish a parked or yielded main to the ready queues: the
+				// carrier it is parked on may itself be pinned in a nested
+				// invocation, in which case only another carrier can run it.
+				if (MainDispatchable() && co->state == CO_READY && !co->queued)
+				{
+					co->queued = true;
+					PushReady(co, 0);
+				}
+				co->busy.store(false);
+				impl->cv.notify_all();
 			}
 			PumpMain(co, plain_yield);
 			if (co->state == CO_TERMINATED || !impl->running)
@@ -2992,6 +3382,10 @@ void BuildDiagNodes(const std::vector<lpCoroutine> &live,
 				}
 			}
 			break;
+		case CO_CLASSINIT:
+			node.wait_kind = CO_WAIT_CLASSINIT;
+			node.monitor = DiagMonitorText(NULL, co->block_class);
+			break;
 		case CO_WAITING:
 			if (co->deadline_ns != 0)
 			{
@@ -3170,6 +3564,10 @@ void AppendDiagNode(std::string &out, const DiagNode &node)
 		out += " in Object.wait on ";
 		out += node.monitor;
 		break;
+	case CO_WAIT_CLASSINIT:
+		out += " waiting for initialization of ";
+		out += node.monitor;
+		break;
 	case CO_WAIT_CHANNEL_SEND:
 	case CO_WAIT_CHANNEL_RECV:
 		out += (node.wait_kind == CO_WAIT_CHANNEL_SEND) ? " blocked sending to "
@@ -3312,12 +3710,70 @@ void Scheduler::DumpThreads()
 				{
 					continue;
 				}
-				snprintf(buf, sizeof(buf), " #%llu(%s busy=%d queued=%d)",
+				snprintf(buf, sizeof(buf), " #%llu(%s busy=%d queued=%d by=%d)",
 				         static_cast<unsigned long long>(c->id), DiagStateName(c->state),
-				         c->busy.load() ? 1 : 0, c->queued ? 1 : 0);
+				         c->busy.load() ? 1 : 0, c->queued ? 1 : 0,
+				         c->busy_by.load());
 				out += buf;
 			}
 			out += "\n";
+		}
+		static const char *kPhaseName[] = { "idle", "dispatch", "runone", "nested-wait" };
+		for (size_t w = 0; w < impl->workers.size(); w++)
+		{
+			WorkerInfo *wi = impl->workers[w];
+			if (!wi)
+			{
+				continue;
+			}
+			int phase = wi->phase.load();
+			snprintf(buf, sizeof(buf), "  worker[%zu] phase=%s host=#%llu guest=#%llu chain=[",
+			         w, (phase >= 0 && phase <= 3) ? kPhaseName[phase] : "?",
+			         static_cast<unsigned long long>(wi->host_id.load()),
+			         static_cast<unsigned long long>(wi->guest_id.load()));
+			out += buf;
+			int depth = wi->chain_depth.load();
+			for (int d = 0; d < depth && d < 32; d++)
+			{
+				snprintf(buf, sizeof(buf), "%s#%llu", d ? "," : "",
+				         static_cast<unsigned long long>(wi->chain[d].load()));
+				out += buf;
+			}
+			out += "]\n";
+		}
+		size_t printed = 0;
+		for (std::map<LPOBJECT_REF, Monitor *>::iterator it = impl->monitors.begin();
+		     it != impl->monitors.end() && printed < 48; ++it)
+		{
+			Monitor *mon = it->second;
+			if (!mon || (!mon->owner && mon->entry.empty() && mon->waiters.empty()))
+			{
+				continue;
+			}
+			printed++;
+			snprintf(buf, sizeof(buf), "  monitor %s owner=#%llu count=%d entry=[",
+			         DiagMonitorText(it->first, NULL).c_str(),
+			         mon->owner ? static_cast<unsigned long long>(mon->owner->id) : 0ULL,
+			         mon->count);
+			out += buf;
+			for (size_t k = 0; k < mon->entry.size(); k++)
+			{
+				lpCoroutine c = mon->entry[k];
+				snprintf(buf, sizeof(buf), "%s#%llu(%s busy=%d)", k ? "," : "",
+				         c ? static_cast<unsigned long long>(c->id) : 0ULL,
+				         c ? DiagStateName(c->state) : "?",
+				         (c && c->busy.load()) ? 1 : 0);
+				out += buf;
+			}
+			out += "] waiters=[";
+			for (size_t k = 0; k < mon->waiters.size(); k++)
+			{
+				lpCoroutine c = mon->waiters[k];
+				snprintf(buf, sizeof(buf), "%s#%llu", k ? "," : "",
+				         c ? static_cast<unsigned long long>(c->id) : 0ULL);
+				out += buf;
+			}
+			out += "]\n";
 		}
 	}
 	for (size_t i = 0; i < nodes.size(); i++)
@@ -3592,16 +4048,101 @@ void Scheduler::MaybeRunDiagnostics(bool idle)
 	}
 }
 
+bool Scheduler::DedicatedCarriers() const
+{
+	return impl && !impl->deterministic && mp > 1;
+}
+
+bool Scheduler::MainDispatchable() const
+{
+	return impl && !impl->deterministic;
+}
+
+bool Scheduler::TryClaimMain(lpCoroutine co)
+{
+	if (!co)
+	{
+		return false;
+	}
+	bool expected = false;
+	if (!co->busy.compare_exchange_strong(expected, true))
+	{
+		return false;
+	}
+	// A wakeup may have queued main while the embedder stack was waiting for
+	// it; that entry is stale once this carrier owns the coroutine.
+	ForgetReady(co);
+	co->busy_by.store(t_worker ? t_worker->index : -1);
+	co->state = CO_RUNNING;
+	co->carrier_id = t_worker ? t_worker->index : -1;
+	t_co = co;
+	t_owner = co;
+	return true;
+}
+
+void Scheduler::EnterPinnedCarrier()
+{
+	bool spawn = false;
+	{
+		std::lock_guard<std::recursive_mutex> lk(impl->m);
+		impl->free_workers--;
+		impl->pinned_workers++;
+		spawn = impl->free_workers < mp;
+	}
+	if (spawn)
+	{
+		std::lock_guard<std::recursive_mutex> lk(impl->m);
+		SpawnReplacementWorkerLocked();
+	}
+}
+
+void Scheduler::LeavePinnedCarrier()
+{
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	impl->pinned_workers--;
+	impl->free_workers++;
+	impl->cv.notify_all();
+}
+
+void Scheduler::SpawnReplacementWorkerLocked()
+{
+	if (!impl || !impl->running)
+	{
+		return;
+	}
+	// Hard cap: pathological nesting must not exhaust the process.
+	if (impl->spawned >= 64)
+	{
+		return;
+	}
+	int index = impl->next_worker_index++;
+	if (static_cast<size_t>(index) >= impl->workers.size())
+	{
+		impl->workers.resize(static_cast<size_t>(index) + 1,
+		                     static_cast<WorkerInfo *>(NULL));
+	}
+	impl->spawned++;
+	std::thread th(&Scheduler::WorkerMain, this, index);
+	th.detach();
+}
+
 void Scheduler::WorkerMain(int index)
 {
 	WorkerInfo *w = new WorkerInfo();
 	w->index = index;
 	{
 		std::lock_guard<std::recursive_mutex> lk(impl->m);
+		if (static_cast<size_t>(index) >= impl->workers.size())
+		{
+			impl->workers.resize(static_cast<size_t>(index) + 1,
+			                     static_cast<WorkerInfo *>(NULL));
+		}
 		impl->workers[static_cast<size_t>(index)] = w;
 		impl->registered++;
+		impl->free_workers++;
 	}
 	t_worker = w;
+	w->phase = 0;
 	if (VMContext::object_heap)
 	{
 		VMLock lk;
@@ -3609,6 +4150,16 @@ void Scheduler::WorkerMain(int index)
 	}
 	while (true)
 	{
+		// A replacement carrier above the configured pool retires once the
+		// pinned carriers that needed it have resumed.
+		if (index >= mp)
+		{
+			std::lock_guard<std::recursive_mutex> lk(impl->m);
+			if (impl->free_workers > mp)
+			{
+				break;
+			}
+		}
 		if (g_thread_dump_request.exchange(false))
 		{
 			DumpThreads();
@@ -3633,6 +4184,8 @@ void Scheduler::WorkerMain(int index)
 		}
 		if (idle)
 		{
+			w->phase = 0;
+			w->guest_id = 0;
 			// See PumpMain: diagnostics take VMLock before the scheduler lock.
 			MaybeRunDiagnostics(true);
 			std::unique_lock<std::recursive_mutex> lk(impl->m);
@@ -3668,6 +4221,7 @@ void Scheduler::WorkerMain(int index)
 		impl->workers[static_cast<size_t>(index)] = NULL;
 		impl->registered--;
 		impl->spawned--;
+		impl->free_workers--;
 	}
 	if (VMContext::object_heap)
 	{
