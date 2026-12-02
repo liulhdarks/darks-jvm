@@ -4458,9 +4458,21 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		}
 		lpMethod tmp_method = NULL;
 		lpClass receiver_class = obj->obj_class;
-if (method_ref->cached_receiver_class.load(std::memory_order_acquire) == receiver_class)
 		{
-			tmp_method = method_ref->cached_method.load(std::memory_order_acquire);
+			unsigned seq1 = method_ref->dispatch_seq.load(std::memory_order_acquire);
+			if ((seq1 & 1u) == 0)
+			{
+				lpClass cached_class =
+					method_ref->cached_receiver_class.load(std::memory_order_relaxed);
+				lpMethod cached_method =
+					method_ref->cached_method.load(std::memory_order_relaxed);
+				std::atomic_thread_fence(std::memory_order_acquire);
+				unsigned seq2 = method_ref->dispatch_seq.load(std::memory_order_relaxed);
+				if (seq1 == seq2 && cached_class == receiver_class)
+				{
+					tmp_method = cached_method;
+				}
+			}
 		}
 		if (!tmp_method)
 		{
@@ -4489,11 +4501,23 @@ if (method_ref->cached_receiver_class.load(std::memory_order_acquire) == receive
 			}
 			if (matched)
 			{
-				// Publish the method before the receiver class that validates
-				// the cache entry.
-				method_ref->cached_method.store(tmp_method, std::memory_order_release);
-				method_ref->cached_receiver_class.store(receiver_class,
-					std::memory_order_release);
+				// Publish (class, method) atomically.  A second writer that finds
+				// the sequence odd simply skips publishing; it already has the
+				// correct method locally.
+				unsigned seq = method_ref->dispatch_seq.load(std::memory_order_relaxed);
+				if ((seq & 1u) == 0 &&
+					method_ref->dispatch_seq.compare_exchange_strong(
+						seq, seq + 1, std::memory_order_acquire,
+						std::memory_order_relaxed))
+				{
+					method_ref->cached_method.store(tmp_method,
+						std::memory_order_relaxed);
+					method_ref->cached_receiver_class.store(receiver_class,
+						std::memory_order_relaxed);
+					std::atomic_thread_fence(std::memory_order_release);
+					method_ref->dispatch_seq.store(seq + 2,
+						std::memory_order_relaxed);
+				}
 			}
 		}
 		if (tmp_method)

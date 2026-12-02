@@ -273,6 +273,12 @@ public:
 	mutable std::atomic<FieldValue*> resolved_static_value;
 	mutable std::atomic<Method*> resolved_method;
 	// Monomorphic inline-style dispatch cache for invokevirtual/interface.
+	// (receiver class, method) is published as an immutable pair through a
+	// sequence counter: writers flip dispatch_seq odd, store both fields and
+	// flip it back even; readers only accept a snapshot whose seq is even and
+	// unchanged across the two field loads.  Without that, a reader could pair
+	// a class with a method resolved for a different receiver class.
+	mutable std::atomic<unsigned> dispatch_seq;
 	mutable std::atomic<Class*> cached_receiver_class;
 	mutable std::atomic<Method*> cached_method;
 	// Stack-level DATA_TYPE of the field descriptor, normalized so an array
@@ -289,6 +295,7 @@ public:
 		resolved_field.store(NULL);
 		resolved_static_value.store(NULL);
 		resolved_method.store(NULL);
+		dispatch_seq.store(0);
 		cached_receiver_class.store(NULL);
 		cached_method.store(NULL);
 		cached_slot_type.store(0);
@@ -302,6 +309,7 @@ public:
 		resolved_field.store(NULL);
 		resolved_static_value.store(NULL);
 		resolved_method.store(NULL);
+		dispatch_seq.store(0);
 		cached_receiver_class.store(NULL);
 		cached_method.store(NULL);
 		cached_slot_type.store(0);
