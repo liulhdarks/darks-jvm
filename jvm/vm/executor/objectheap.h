@@ -941,19 +941,23 @@ private:
 	std::vector<ThreadStack *> thread_stacks;
 
 	std::recursive_mutex gc_mutex;
-	bool gc_enabled;
+	// Read by the lock-free MaybeGC fast path on every allocation, so the
+	// flags it consults are atomic.  They change only around collections and
+	// their values are advisory for the fast path (a stale read falls back to
+	// the locked path).
+	std::atomic<bool> gc_enabled;
 	bool gc_log;
 	std::atomic<bool> in_gc;
-	int no_gc_depth;
+	std::atomic<int> no_gc_depth;
 	GCCollector *collector;
 	size_t requested_initial_heap;
 	size_t requested_max_heap;
 	size_t initial_heap_bytes;
 	size_t max_heap_bytes;
-	bool oom_in_progress;
+	std::atomic<bool> oom_in_progress;
 	size_t base_threshold;
-	size_t threshold;
-	size_t live_bytes;
+	std::atomic<size_t> threshold;
+	std::atomic<size_t> live_bytes;
 	int gc_runs;
 	size_t gc_freed_total;
 	size_t gc_freed_last;

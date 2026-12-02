@@ -481,6 +481,26 @@ void ObjectHeap::AccountFieldGrowth(size_t bytes)
 
 void ObjectHeap::MaybeGC()
 {
+	// Steady-state fast path: no collection is due and no request is pending,
+	// so the locked block below would only read the accounting and return.
+	// live_bytes/threshold are atomics; a stale read can only delay a
+	// collection by one allocation or fall through to the locked path, which
+	// re-reads them and decides again.
+	if (cms_mode)
+	{
+		const size_t live = live_bytes.load(std::memory_order_relaxed);
+		const bool near_max = max_heap_bytes != 0 &&
+			live > max_heap_bytes - (max_heap_bytes >> 3);
+		if (gc_enabled.load(std::memory_order_relaxed) &&
+		    no_gc_depth.load(std::memory_order_relaxed) == 0 &&
+		    !oom_in_progress.load(std::memory_order_relaxed) &&
+		    !in_gc.load(std::memory_order_relaxed) &&
+		    !cms_gc_deferred.load(std::memory_order_relaxed) &&
+		    live < threshold.load(std::memory_order_relaxed) && !near_max)
+		{
+			return;
+		}
+	}
 	// Read the accounting under the heap mutex (allocations update it there),
 	// then collect without it: the collector stops the world, and the
 	// safepoint handshake must not run with the heap mutex already held.
@@ -1484,7 +1504,8 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 	{
 		fprintf(stderr,
 			"gc-collect run=%d objects=%zu freed=%zu bytes live=%zu bytes\n",
-			gc_runs, freed_objects, freed_bytes, live_bytes);
+			gc_runs, freed_objects, freed_bytes,
+			live_bytes.load());
 	}
 
 	in_gc = false;
@@ -1537,7 +1558,7 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 		        root_jni_ms, slots_before, free_before, live_bytes_before,
 		        live_objects_before, threshold_before, max_heap_bytes,
 		        live_bytes_before, freed_objects,
-		        freed_bytes, live_bytes, live_objects, root_stacks,
+		        freed_bytes, live_bytes.load(), live_objects, root_stacks,
 		        root_static_fields, root_classes, root_cp_entries,
 		        root_cp_strings, root_temp_slots, root_global_count,
 		        root_jni_envs, trigger_frame.c_str());
@@ -1781,7 +1802,8 @@ void ObjectHeap::RunMarkPause(const char *reason)
 		{
 			fprintf(stderr,
 				"gc-collect run=%d objects=%zu freed=%zu bytes live=%zu bytes\n",
-				gc_runs, freed_objects, freed_bytes, live_bytes);
+				gc_runs, freed_objects, freed_bytes,
+			live_bytes.load());
 		}
 		mark_cycle_active.store(false);
 	}
@@ -1846,7 +1868,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 	        root_jni_ms, cycle_slots_before, cycle_free_before,
 	        cycle_live_bytes_before, cycle_live_objects_before,
 	        cycle_threshold_before, max_heap_bytes, cycle_live_bytes_before,
-	        freed_objects, freed_bytes, live_bytes, live_objects, root_stacks,
+	        freed_objects, freed_bytes, live_bytes.load(), live_objects, root_stacks,
 	        root_static_fields, root_classes, root_cp_entries,
 	        root_cp_strings, root_temp_slots, root_global_count,
 	        root_jni_envs, cycle_trigger_frame.c_str());
@@ -2416,7 +2438,7 @@ void ObjectHeap::CmsFinishSweepLocked()
 		fprintf(stderr,
 		        "gc-collect run=%d objects=%zu freed=%zu bytes live=%zu bytes\n",
 		        gc_runs, cms_sweep_freed_objects, cms_sweep_freed_bytes,
-		        live_bytes);
+		        live_bytes.load());
 	}
 	if (GcStatsEnabled())
 	{
@@ -2426,8 +2448,9 @@ void ObjectHeap::CmsFinishSweepLocked()
 		        "live_after=%zu objs_after=%zu threshold_after=%zu "
 		        "ref_entries=%zu ref_cap=%zu ref_shrinks=%zu\n",
 		        gc_runs, cms_sweep_ms, cms_swept_slots,
-		        cms_sweep_freed_objects, cms_sweep_freed_bytes, live_bytes,
-		        live_objects, threshold, ref_index.size(),
+		        cms_sweep_freed_objects, cms_sweep_freed_bytes,
+		        live_bytes.load(),
+		        live_objects, threshold.load(), ref_index.size(),
 		        ref_index.capacity(), ref_index_shrinks);
 	}
 	DumpHeapHistogram();
