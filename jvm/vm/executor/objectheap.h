@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -213,6 +214,157 @@ private:
 };
 
 
+// Heap object table: slot index -> lpObject, slot 0 unused so that a zero
+// reference means null.  Objects never move and a reference (LPOBJECT_REF) is
+// the address of the object's index field, so the table only maps a stable
+// slot number to the current occupant.
+//
+// The collector and the allocator are the only writers and they run under
+// VMLock; readers are the interpreter's field/array helpers on every worker.
+// Those used to take the global VMLock just to translate a reference, which
+// serialized all heap reads.  The table is split into immovable 4096-slot
+// chunks so a lookup needs no lock: a reader loads the published size
+// (acquire), the published chunk array (acquire) and the slot (relaxed).
+// A writer publishes the chunk, then the chunk array, then the size with a
+// release store, so any slot the reader can address is fully constructed.
+class SlotTable
+{
+public:
+	static const size_t kChunkShift = 12;
+	static const size_t kChunkSize = static_cast<size_t>(1) << kChunkShift;
+	static const size_t kChunkMask = kChunkSize - 1;
+
+	SlotTable() : count_(0), top_(NULL), top_cap_(0) {}
+	~SlotTable() { clear(); }
+
+	size_t size() const { return count_.load(std::memory_order_acquire); }
+
+	lpObject operator[](size_t index) const
+	{
+		if (index >= count_.load(std::memory_order_acquire))
+		{
+			return NULL;
+		}
+		Chunk **top = top_.load(std::memory_order_acquire);
+		if (!top)
+		{
+			return NULL;
+		}
+		Chunk *chunk = top[index >> kChunkShift];
+		if (!chunk)
+		{
+			return NULL;
+		}
+		return chunk->slots[index & kChunkMask].load(std::memory_order_relaxed);
+	}
+
+	// Reserve slots up front; chunks are created on first write and every
+	// unwritten slot reads as NULL.  Only used by ObjectHeap::initialize.
+	void assign(size_t slots, lpObject value)
+	{
+		clear();
+		EnsureTop(slots);
+		count_.store(slots, std::memory_order_release);
+	}
+
+	// Writer-side publish.  The slot is stored before the size that covers it
+	// becomes visible, so a reader that can address the slot sees the value.
+	void Set(size_t index, lpObject value)
+	{
+		const bool grow = index >= count_.load(std::memory_order_relaxed);
+		if (grow)
+		{
+			EnsureTop(index + 1);
+		}
+		Chunk *chunk = EnsureChunk(index);
+		chunk->slots[index & kChunkMask].store(value, std::memory_order_relaxed);
+		if (grow)
+		{
+			count_.store(index + 1, std::memory_order_release);
+		}
+	}
+
+	void clear()
+	{
+		Chunk **top = top_.exchange(NULL, std::memory_order_acq_rel);
+		if (top)
+		{
+			for (size_t i = 0; i < top_cap_; i++)
+			{
+				delete top[i];
+			}
+			delete[] top;
+		}
+		for (size_t i = 0; i < old_tops_.size(); i++)
+		{
+			delete[] old_tops_[i];
+		}
+		old_tops_.clear();
+		count_.store(0, std::memory_order_release);
+		top_cap_ = 0;
+	}
+
+private:
+	struct Chunk
+	{
+		std::atomic<lpObject> slots[kChunkSize];
+
+		Chunk()
+		{
+			for (size_t i = 0; i < kChunkSize; i++)
+			{
+				slots[i].store(NULL, std::memory_order_relaxed);
+			}
+		}
+	};
+
+	void EnsureTop(size_t slots)
+	{
+		size_t need = (slots + kChunkMask) >> kChunkShift;
+		if (need == 0)
+		{
+			need = 1;
+		}
+		if (top_.load(std::memory_order_relaxed) && need <= top_cap_)
+		{
+			return;
+		}
+		size_t cap = top_cap_ ? top_cap_ : 1024;
+		while (cap < need)
+		{
+			cap <<= 1;
+		}
+		Chunk **next = new Chunk *[cap]();
+		Chunk **old = top_.load(std::memory_order_relaxed);
+		if (old)
+		{
+			memcpy(next, old, top_cap_ * sizeof(Chunk *));
+			// Readers may still hold the old array; keep it until clear().
+			old_tops_.push_back(old);
+		}
+		top_cap_ = cap;
+		top_.store(next, std::memory_order_release);
+	}
+
+	Chunk *EnsureChunk(size_t index)
+	{
+		const size_t chunk_index = index >> kChunkShift;
+		Chunk **top = top_.load(std::memory_order_relaxed);
+		Chunk *chunk = top[chunk_index];
+		if (!chunk)
+		{
+			chunk = new Chunk();
+			top[chunk_index] = chunk;
+		}
+		return chunk;
+	}
+
+	std::atomic<size_t> count_;
+	std::atomic<Chunk **> top_;
+	size_t top_cap_;
+	std::vector<Chunk **> old_tops_;
+};
+
 // ObjectHeap owns every Java object. References (LPOBJECT_REF) are pointers to
 // an object's "index" field, so objects must never move; the collector is a
 // non-moving mark-sweep.
@@ -231,9 +383,9 @@ class ObjectHeap
 {
 
 public:
-	// Heap references are indices into this vector; slot 0 is unused so that a
+	// Heap references are indices into this table; slot 0 is unused so that a
 	// zero reference means "null".
-	std::vector<lpObject> objs;
+	SlotTable objs;
 
 	OBJECT_REF sequence;
 

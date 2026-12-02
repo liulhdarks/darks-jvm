@@ -458,10 +458,10 @@ void CollectChannelWaiters(std::map<OBJECT_REF, std::vector<ChannelWaiterInfo> >
 	{
 		return;
 	}
-	std::vector<lpObject> &objs = VMContext::object_heap->objs;
-	for (size_t i = 0; i < objs.size(); i++)
+	ObjectHeap *heap = VMContext::object_heap;
+	for (size_t i = 0; i < heap->objs.size(); i++)
 	{
-		lpObject obj = objs[i];
+		lpObject obj = heap->objs[i];
 		if (!obj || !obj->obj_class || !obj->obj_class->thisClass)
 		{
 			continue;

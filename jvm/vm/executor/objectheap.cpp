@@ -196,7 +196,7 @@ ObjectHeap::~ObjectHeap()
 		if (objs[i])
 		{
 			delete objs[i];
-			objs[i] = NULL;
+			objs.Set(i, NULL);
 		}
 	}
 	objs.clear();
@@ -763,7 +763,7 @@ void ObjectHeap::ReleaseSlot(lpObject obj)
 	if (index > 0 && static_cast<size_t>(index) < objs.size() &&
 	    objs[static_cast<size_t>(index)] == obj)
 	{
-		objs[static_cast<size_t>(index)] = NULL;
+		objs.Set(static_cast<size_t>(index), NULL);
 		if (mark_cycle_active.load() && static_cast<size_t>(index) < marked.size())
 		{
 			// The slot is recycled immediately; drop the allocate-black mark
@@ -1989,7 +1989,7 @@ void ObjectHeap::SweepPending(size_t max_objects)
 		// alive through a dangling reference.
 		UnindexObject(obj);
 		delete obj;
-		objs[static_cast<size_t>(index)] = NULL;
+		objs.Set(static_cast<size_t>(index), NULL);
 		// Reuse the slot on the next allocation.  An address-validated
 		// reference can never alias the recycled slot because the new object
 		// lives at a different address.
@@ -2371,7 +2371,7 @@ void ObjectHeap::CmsSweepScanLocked(size_t max_slots)
 		const size_t bytes = ObjectBytes(obj);
 		UnindexObject(obj);
 		delete obj;
-		objs[index] = NULL;
+		objs.Set(index, NULL);
 		free_indices.push_back(static_cast<OBJECT_REF>(index));
 		live_bytes -= bytes;
 		live_objects--;
@@ -2518,11 +2518,8 @@ bool ObjectHeap::Register(lpObject obj, LPOBJECT_REF &object_ref)
 		index = sequence++;
 	}
 	obj->index = index;
-	if (static_cast<size_t>(index) >= objs.size())
-	{
-		objs.resize(static_cast<size_t>(index) + 1, NULL);
-	}
-	objs[static_cast<size_t>(index)] = obj;
+	// Publishes the slot before the size that covers it becomes visible.
+	objs.Set(static_cast<size_t>(index), obj);
 	IndexObject(obj);
 	if (mark_cycle_active.load())
 	{
@@ -2849,9 +2846,13 @@ bool ObjectHeap::NewStringObject(unsigned short *data, int length, LPOBJECT_REF 
 
 bool ObjectHeap::GetObject(OBJECT_REF obj_ref, lpObject &obj)
 {
-	VMLock lk;
+	// Lock-free: the slot table publishes a chunk, then the slot, then the
+	// size with release stores, and a mutator only looks up a reference it
+	// holds on its own operand stack, which the collector treats as a root.
+	// Taking VMLock here serialized every field and array read on every
+	// worker.
 	obj = NULL;
-	if (obj_ref <= 0 || static_cast<size_t>(obj_ref) >= objs.size())
+	if (obj_ref <= 0)
 	{
 		return false;
 	}
