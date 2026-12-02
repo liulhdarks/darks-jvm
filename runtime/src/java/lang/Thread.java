@@ -124,6 +124,11 @@ public class Thread implements Runnable
         if (parent != null)
         {
             this.tls = ThreadLocal.inherit(parent.tls);
+            // Match the JDK: a new thread starts with its parent's context
+            // class loader.  Spring Boot creates helper threads for background
+            // preinitialisation and for @ConditionalOnClass evaluation, and
+            // those look classes and resources up through the context loader.
+            this.contextClassLoader = parent.contextClassLoader;
         }
     }
 

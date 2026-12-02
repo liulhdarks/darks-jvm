@@ -18,7 +18,8 @@ public class ZipFile implements Closeable
     private final String name;
     private long handle;
     private boolean open;
-    private HashMap<String, ZipEntry> entries;
+    // Fully built before it is published; see entryMap().
+    private volatile HashMap<String, ZipEntry> entries;
 
     public ZipFile(String name) throws IOException
     {
@@ -71,27 +72,41 @@ public class ZipFile implements Closeable
     private HashMap<String, ZipEntry> entryMap() throws IOException
     {
         ensureOpen();
-        if (entries != null)
+        // The map is built into a local and published complete through the
+        // volatile field: a second thread must never see a half-filled map and
+        // report a live entry as missing (Spring Boot and Tomcat scan the same
+        // archive from several threads while the VM starts).
+        HashMap<String, ZipEntry> map = entries;
+        if (map != null)
         {
-            return entries;
+            return map;
         }
-        entries = new HashMap<String, ZipEntry>();
-        String[] names = names0(handle);
-        for (int i = 0; i < names.length; i++)
+        synchronized (this)
         {
-            String entryName = names[i];
-            if (entryName == null || entryName.length() == 0
-                || entryName.charAt(entryName.length() - 1) == '/')
+            map = entries;
+            if (map != null)
             {
-                continue;
+                return map;
             }
-            ZipEntry entry = new ZipEntry(entryName);
-            entry.setSize(size0(handle, entryName));
-            entry.setCompressedSize(compressedSize0(handle, entryName));
-            entry.setMethod(method0(handle, entryName));
-            entries.put(entryName, entry);
+            map = new HashMap<String, ZipEntry>();
+            String[] names = names0(handle);
+            for (int i = 0; i < names.length; i++)
+            {
+                String entryName = names[i];
+                if (entryName == null || entryName.length() == 0
+                    || entryName.charAt(entryName.length() - 1) == '/')
+                {
+                    continue;
+                }
+                ZipEntry entry = new ZipEntry(entryName);
+                entry.setSize(size0(handle, entryName));
+                entry.setCompressedSize(compressedSize0(handle, entryName));
+                entry.setMethod(method0(handle, entryName));
+                map.put(entryName, entry);
+            }
+            entries = map;
+            return map;
         }
-        return entries;
     }
 
     public ZipEntry getEntry(String name)

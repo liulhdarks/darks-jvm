@@ -13,8 +13,10 @@ public class JarFile extends java.util.zip.ZipFile
 {
     public static final String MANIFEST_NAME = "META-INF/MANIFEST.MF";
 
-    private Manifest manifest;
-    private boolean manifestRead;
+    private volatile Manifest manifest;
+    private volatile boolean manifestRead;
+    // Guards against a re-entrant read while the manifest is parsed.
+    private boolean manifestReading;
 
     public JarFile(String name) throws IOException
     {
@@ -38,24 +40,48 @@ public class JarFile extends java.util.zip.ZipFile
 
     public Manifest getManifest() throws IOException
     {
-        if (!manifestRead)
+        if (manifestRead)
         {
-            manifestRead = true;
-            java.util.zip.ZipEntry entry = super.getEntry(MANIFEST_NAME);
-            if (entry != null)
+            return manifest;
+        }
+        synchronized (this)
+        {
+            if (manifestRead)
             {
-                InputStream input = super.getInputStream(entry);
-                try
+                return manifest;
+            }
+            if (manifestReading)
+            {
+                return null;
+            }
+            manifestReading = true;
+            Manifest loaded = null;
+            try
+            {
+                java.util.zip.ZipEntry entry = super.getEntry(MANIFEST_NAME);
+                if (entry != null)
                 {
-                    manifest = new Manifest(input);
-                }
-                finally
-                {
-                    input.close();
+                    InputStream input = super.getInputStream(entry);
+                    try
+                    {
+                        loaded = new Manifest(input);
+                    }
+                    finally
+                    {
+                        input.close();
+                    }
                 }
             }
+            finally
+            {
+                manifestReading = false;
+            }
+            // Publish the value before the flag that guards it, so a reader
+            // that observes manifestRead also observes the parsed manifest.
+            manifest = loaded;
+            manifestRead = true;
+            return manifest;
         }
-        return manifest;
     }
 
     public JarEntry getJarEntry(String name)

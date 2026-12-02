@@ -25,6 +25,7 @@
 #include <atomic>
 #include <vector>
 #include <map>
+#include <mutex>
 
 
 namespace {
@@ -102,23 +103,46 @@ struct LambdaInfo
 // Kept alive until process exit: the table is bookkeeping for objects that
 // live as long as the interpreter, and a heap-allocated map keeps its
 // entries reachable from a global for leak checkers.
+// Several workers register and dispatch lambdas at the same time, so the table
+// and the id counter are serialized.  Entries are never erased, which keeps a
+// value's address valid after the lock is dropped: a lookup returns the node
+// pointer and everything below is written once, before the insertion.
+std::mutex &LambdaMutex()
+{
+	static std::mutex *mutex = new std::mutex();
+	return *mutex;
+}
+
 std::map<int, LambdaInfo> &LambdaTable()
 {
 	static std::map<int, LambdaInfo> *table = new std::map<int, LambdaInfo>();
 	return *table;
 }
 #define g_lambdas LambdaTable()
-int g_next_lambda_id = 1;
+std::atomic<int> g_next_lambda_id(1);
 
-lpClass FindSyntheticLambdaClass(const std::string &iface_name,
-                                 lpClassLoader loader)
+int RegisterLambda(const LambdaInfo &info)
 {
-	static std::map<std::string, lpClass> *cache = new std::map<std::string, lpClass>();
-	std::map<std::string, lpClass>::iterator it = cache->find(iface_name);
-	if (it != cache->end())
+	int lambda_id = g_next_lambda_id.fetch_add(1);
+	std::lock_guard<std::mutex> guard(LambdaMutex());
+	g_lambdas[lambda_id] = info;
+	return lambda_id;
+}
+
+LambdaInfo *FindLambda(int lambda_id)
+{
+	std::lock_guard<std::mutex> guard(LambdaMutex());
+	std::map<int, LambdaInfo>::iterator it = g_lambdas.find(lambda_id);
+	if (it == g_lambdas.end())
 	{
-		return it->second;
+		return NULL;
 	}
+	return &it->second;
+}
+
+lpClass BuildSyntheticLambdaClass(const std::string &iface_name,
+                                  lpClassLoader loader)
+{
 	lpClass synth = new Class(CT_OBJECT);
 	std::string synth_name = "darks/Lambda$" + iface_name;
 	synth->thisClass = new ClassConstant();
@@ -142,8 +166,28 @@ lpClass FindSyntheticLambdaClass(const std::string &iface_name,
 	synth->interfaces[0]->name = new CHAR[iface_name.size() + 1];
 	memcpy(synth->interfaces[0]->name, iface_name.c_str(), iface_name.size() + 1);
 	synth->accFlag = 0;
-	(*cache)[iface_name] = synth;
 	return synth;
+}
+
+lpClass FindSyntheticLambdaClass(const std::string &iface_name,
+                                 lpClassLoader loader)
+{
+	static std::map<std::string, lpClass> *cache = new std::map<std::string, lpClass>();
+	{
+		std::lock_guard<std::mutex> guard(LambdaMutex());
+		std::map<std::string, lpClass>::iterator it = cache->find(iface_name);
+		if (it != cache->end())
+		{
+			return it->second;
+		}
+	}
+	// Built outside the lock: creating the class can load java/lang/Object,
+	// which must not run under the lambda mutex.
+	lpClass synth = BuildSyntheticLambdaClass(iface_name, loader);
+	std::lock_guard<std::mutex> guard(LambdaMutex());
+	std::pair<std::map<std::string, lpClass>::iterator, bool> inserted =
+		cache->insert(std::pair<std::string, lpClass>(iface_name, synth));
+	return inserted.first->second;
 }
 
 void StoreSlotField(lpObject obj, const std::string &name, const Slot &slot,
@@ -3759,11 +3803,10 @@ bool StackFrame::ExecuteInvokeDynamic(U2 index)
 			info.captures.push_back(cap);
 			cap_index++;
 		}
-		int lambda_id = g_next_lambda_id++;
+		int lambda_id = RegisterLambda(info);
 		Slot id_slot;
 		id_slot.iValue = lambda_id;
 		StoreSlotField(lambda_obj, "$lambda:id", id_slot, false);
-		g_lambdas[lambda_id] = info;
 		for (int i = 0; i < cap_slots; i++)
 		{
 			Slot ignored;
@@ -4278,12 +4321,12 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		}
 		if (lambda_id > 0)
 		{
-			std::map<int, LambdaInfo>::iterator li = g_lambdas.find(lambda_id);
-			if (li != g_lambdas.end() && method->methodName &&
+			LambdaInfo *li = FindLambda(lambda_id);
+			if (li != NULL && method->methodName &&
 			    method->methodName->GetName())
 			{
 				const char *call_name = method->methodName->GetName();
-				const std::string &sam = li->second.sam_name;
+				const std::string &sam = li->sam_name;
 				if (sam.size() > 0 &&
 				    strncmp(call_name, sam.c_str(), sam.size()) == 0 &&
 				    call_name[sam.size()] == '\0')
@@ -5205,12 +5248,12 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 bool StackFrame::InvokeLambda(int lambda_id, lpMethod call_method,
                               const vector<TypeDesc> &call_args)
 {
-	std::map<int, LambdaInfo>::iterator it = g_lambdas.find(lambda_id);
-	if (it == g_lambdas.end())
+	LambdaInfo *found = FindLambda(lambda_id);
+	if (found == NULL)
 	{
 		return false;
 	}
-	LambdaInfo &info = it->second;
+	LambdaInfo &info = *found;
 	if (!info.target_method || !info.target_method->methodDesc)
 	{
 		return false;
