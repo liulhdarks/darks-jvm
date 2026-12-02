@@ -855,6 +855,12 @@ private:
 
 	void AccountAllocation(lpObject obj);
 
+	// Publishes an already constructed, still unreachable object: checks -Xmx,
+	// reserves its slot and charges the live accounting in one short VMLock.
+	// Construction runs before this so the lock is not held across the C++
+	// allocation of the object or its array payload.
+	bool AdmitObject(lpObject obj, LPOBJECT_REF &object_ref);
+
 	void ConfigureFromEnvironment();
 
 	// Resolves the heap limits from the requested -Xms/-Xmx values, falling

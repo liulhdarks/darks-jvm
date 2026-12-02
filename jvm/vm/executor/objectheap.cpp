@@ -469,6 +469,25 @@ void ObjectHeap::AccountAllocation(lpObject obj)
 	live_objects++;
 }
 
+bool ObjectHeap::AdmitObject(lpObject obj, LPOBJECT_REF &object_ref)
+{
+	// The object is fully built but unreachable (no slot, no root), so a
+	// collection cannot observe it.  Only publishing it, the -Xmx check that
+	// must not race another admission and the accounting need the lock.
+	VMLock lk;
+	if (WouldExceedMax(ObjectBytes(obj)))
+	{
+		ThrowHeapOOM();
+		return false;
+	}
+	if (!Register(obj, object_ref))
+	{
+		return false;
+	}
+	AccountAllocation(obj);
+	return true;
+}
+
 void ObjectHeap::AccountFieldGrowth(size_t bytes)
 {
 	if (bytes == 0)
@@ -2563,10 +2582,11 @@ bool ObjectHeap::Register(lpObject obj, LPOBJECT_REF &object_ref)
 
 bool ObjectHeap::NewObject(lpClass clazz, LPOBJECT_REF &object_ref)
 {
-	// Collect before acquiring the heap mutex: the collector stops the world
-	// and must not run with the heap mutex already held (lock order).
+	// Collect before building the object: the collector stops the world and
+	// must not run with the heap mutex already held (lock order).  The object
+	// is unreachable until AdmitObject publishes it, so construction runs
+	// outside VMLock.
 	MaybeGC();
-	VMLock lk;
 	lpObject obj = new JObject(clazz);
 	if (!obj)
 	{
@@ -2577,25 +2597,17 @@ bool ObjectHeap::NewObject(lpClass clazz, LPOBJECT_REF &object_ref)
 		delete obj;
 		return false;
 	}
-	if (WouldExceedMax(ObjectBytes(obj)))
-	{
-		delete obj;
-		ThrowHeapOOM();
-		return false;
-	}
-	if (!Register(obj, object_ref))
+	if (!AdmitObject(obj, object_ref))
 	{
 		delete obj;
 		return false;
 	}
-	AccountAllocation(obj);
 	return true;
 }
 
 bool ObjectHeap::NewArrayObject(int size, lpClass clazz, LPOBJECT_REF &object_ref)
 {
 	MaybeGC();
-	VMLock lk;
 	if (size < 0)
 	{
 		return false;
@@ -2614,27 +2626,17 @@ bool ObjectHeap::NewArrayObject(int size, lpClass clazz, LPOBJECT_REF &object_re
 		delete obj;
 		return false;
 	}
-	if (WouldExceedMax(ObjectBytes(obj)))
-	{
-		delete obj;
-		ThrowHeapOOM();
-		return false;
-	}
-	LPOBJECT_REF ref = NULL;
-	if (!Register(obj, ref))
+	if (!AdmitObject(obj, object_ref))
 	{
 		delete obj;
 		return false;
 	}
-	object_ref = ref;
-	AccountAllocation(obj);
 	return true;
 }
 
 bool ObjectHeap::NewObjectArrayObject(int size, lpClass clazz, LPOBJECT_REF &object_ref)
 {
 	MaybeGC();
-	VMLock lk;
 	if (size < 0)
 	{
 		return false;
@@ -2656,20 +2658,11 @@ bool ObjectHeap::NewObjectArrayObject(int size, lpClass clazz, LPOBJECT_REF &obj
 		delete obj;
 		return false;
 	}
-	if (WouldExceedMax(ObjectBytes(obj)))
-	{
-		delete obj;
-		ThrowHeapOOM();
-		return false;
-	}
-	LPOBJECT_REF ref = NULL;
-	if (!Register(obj, ref))
+	if (!AdmitObject(obj, object_ref))
 	{
 		delete obj;
 		return false;
 	}
-	object_ref = ref;
-	AccountAllocation(obj);
 	return true;
 }
 
