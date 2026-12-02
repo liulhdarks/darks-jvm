@@ -40,8 +40,10 @@ public:
 	// Resolved direct superinterfaces, in declaration order.  Field
 	// resolution (JVMS 5.4.3.2) searches these before the superclass.
 	std::vector<lpClass> interface_classes;
-	// For CT_ARRAY classes: the element class when it is already known.
-	lpClass component_class;
+	// For CT_ARRAY classes: the element class, resolved once on first use.
+	// Array classes are immutable, so publishing it keeps the array-store type
+	// check off the VMLock path after the first store.
+	std::atomic<lpClass> component_class;
 	// Element representation of a CT_ARRAY class, derived from its class name
 	// once (0 = not derived yet).  Array allocation calls this for every
 	// array, and parsing the descriptor allocates a string each time.

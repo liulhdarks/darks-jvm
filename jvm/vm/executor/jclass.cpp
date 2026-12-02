@@ -34,7 +34,7 @@ Class::Class()
 	clinitMethod = NULL;
 	classloader = NULL;
 	super_class = NULL;
-	component_class = NULL;
+	component_class.store(NULL);
 	array_element_type.store(0);
 	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
 	initialization_owner.store(0, std::memory_order_relaxed);
@@ -65,7 +65,7 @@ Class::Class(ClassType class_type)
 	clinitMethod = NULL;
 	classloader = NULL;
 	super_class = NULL;
-	component_class = NULL;
+	component_class.store(NULL);
 	array_element_type.store(0);
 	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
 	initialization_owner.store(0, std::memory_order_relaxed);

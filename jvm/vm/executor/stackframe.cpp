@@ -6413,22 +6413,37 @@ lpClass ArrayElementClass(lpClassLoader loader, lpObject array)
 	{
 		return NULL;
 	}
+	// The element class of an array class never changes, so resolve it once and
+	// keep the array-store type check off the VMLock path.  A NULL answer means
+	// the component is not loaded (or the type is primitive), which the check
+	// treats as "cannot prove a violation".
+	lpClass cached = array->obj_class->component_class.load(std::memory_order_acquire);
+	if (cached)
+	{
+		return cached;
+	}
 	const char *name = array->obj_class->thisClass->GetName();
 	if (!name || name[0] != '[')
 	{
 		return NULL;
 	}
 	const char *comp = name + 1;
+	lpClass element = NULL;
 	if (comp[0] == 'L' && comp[strlen(comp) - 1] == ';')
 	{
 		std::string internal(comp + 1, strlen(comp) - 2);
-		return LoadedComponentClass(loader, internal.c_str());
+		element = LoadedComponentClass(loader, internal.c_str());
 	}
-	if (comp[0] == '[')
+	else if (comp[0] == '[')
 	{
-		return LoadedComponentClass(loader, comp);
+		element = LoadedComponentClass(loader, comp);
 	}
-	return NULL;
+	if (element)
+	{
+		// Concurrent resolvers all publish the same permanent Class*.
+		array->obj_class->component_class.store(element, std::memory_order_release);
+	}
+	return element;
 }
 
 bool SetArrayException(const char *class_name, const std::string &message)
