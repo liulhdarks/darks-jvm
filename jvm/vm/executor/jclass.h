@@ -48,6 +48,10 @@ public:
 	// once (0 = not derived yet).  Array allocation calls this for every
 	// array, and parsing the descriptor allocates a string each time.
 	mutable std::atomic<int> array_element_type;
+	// Array classes for the primitive newarray opcodes (atype 4..11), resolved
+	// through this class's loader on first use.  newarray runs for every
+	// primitive array creation, and the loader lookup took the class lock.
+	mutable std::atomic<lpClass> primitive_array_cache[8];
 
 	// Class file version (major 45..55 supported; 52 == Java 8, 55 == Java 11).
 	U2 major_version;

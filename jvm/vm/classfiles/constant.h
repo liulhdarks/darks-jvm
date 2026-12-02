@@ -199,11 +199,17 @@ public:
 	// class either way.
 	mutable std::atomic<Class*> resolved_class;
 
+	// Array class "[L<name>;" (or "[[<name>;" for an array component).
+	// anewarray resolves it from this constant for every execution; the
+	// resolved array class is loader-owned metadata like resolved_class.
+	mutable std::atomic<Class*> resolved_array_class;
+
 public:
 	ClassConstant() : Constant(CLASS_CONSTANT, (LPSTR)"Class")
 	{
 		utf8 = NULL;
 		resolved_class.store(NULL);
+		resolved_array_class.store(NULL);
 	}
 
 	void Parse(BytesInputStream *bis);

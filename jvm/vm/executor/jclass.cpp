@@ -36,6 +36,10 @@ Class::Class()
 	super_class = NULL;
 	component_class.store(NULL);
 	array_element_type.store(0);
+	for (int i = 0; i < 8; i++)
+	{
+		primitive_array_cache[i].store(NULL);
+	}
 	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
 	initialization_owner.store(0, std::memory_order_relaxed);
 	inner_classes = NULL;
@@ -67,6 +71,10 @@ Class::Class(ClassType class_type)
 	super_class = NULL;
 	component_class.store(NULL);
 	array_element_type.store(0);
+	for (int i = 0; i < 8; i++)
+	{
+		primitive_array_cache[i].store(NULL);
+	}
 	initialization_state.store(CLASS_UNINITIALIZED, std::memory_order_relaxed);
 	initialization_owner.store(0, std::memory_order_relaxed);
 	inner_classes = NULL;

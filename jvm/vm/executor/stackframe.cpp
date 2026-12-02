@@ -6159,25 +6159,37 @@ bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_d
 
 bool StackFrame::ExecuteNewArray(U1 index)
 {
-	char atype = 0;
-	switch (index)
-	{
-	case 4:  atype = 'Z'; break; // boolean
-	case 5:  atype = 'C'; break; // char
-	case 6:  atype = 'F'; break; // float
-	case 7:  atype = 'D'; break; // double
-	case 8:  atype = 'B'; break; // byte
-	case 9:  atype = 'S'; break; // short
-	case 10: atype = 'I'; break; // int
-	case 11: atype = 'J'; break; // long
-	default:
-		throw new VMExecutorException("Invalid newarray type.");
-	}
-	char name[3] = { '[', atype, '\0' };
+	// The array class of a primitive type is fixed for this class's loader, so
+	// the first execution resolves it and later ones read it from the class.
 	lpClass array_class = NULL;
-	if (!FindClassOrError(class_loader, name, array_class))
+	if (index >= 4 && index <= 11)
 	{
-		return false;
+		array_class = clazz->primitive_array_cache[index - 4].load(
+			std::memory_order_acquire);
+	}
+	if (!array_class)
+	{
+		char atype = 0;
+		switch (index)
+		{
+		case 4:  atype = 'Z'; break; // boolean
+		case 5:  atype = 'C'; break; // char
+		case 6:  atype = 'F'; break; // float
+		case 7:  atype = 'D'; break; // double
+		case 8:  atype = 'B'; break; // byte
+		case 9:  atype = 'S'; break; // short
+		case 10: atype = 'I'; break; // int
+		case 11: atype = 'J'; break; // long
+		default:
+			throw new VMExecutorException("Invalid newarray type.");
+		}
+		char name[3] = { '[', atype, '\0' };
+		if (!FindClassOrError(class_loader, name, array_class))
+		{
+			return false;
+		}
+		clazz->primitive_array_cache[index - 4].store(
+			array_class, std::memory_order_release);
 	}
 	Slot slot;
 	op_stack->top(0, slot);
@@ -6213,48 +6225,52 @@ bool StackFrame::ExecuteNewObjectArray(U2 index)
 	{
 		return false;
 	}
-	// anewarray names the *component* type; the new object has the array
-	// class "[" + component (needed for checkcast/instanceof on arrays).
-	// anewarray runs for every object-array creation (varargs, string
-	// arrays).  The class name only feeds the lookup, so format it on the
-	// stack instead of building two strings.
-	const char *component = cc->utf8->bytes;
-	const size_t component_len = strlen(component);
-	char name_buf[256];
-	std::string name_heap;
-	const char *array_name;
-	if (component[0] == '[')
+	lpClass array_class = cc->resolved_array_class.load(std::memory_order_acquire);
+	if (!array_class)
 	{
-		if (component_len + 1 < sizeof(name_buf))
+		// anewarray names the *component* type; the new object has the array
+		// class "[" + component (needed for checkcast/instanceof on arrays).
+		// anewarray runs for every object-array creation (varargs, string
+		// arrays).  The class name only feeds the lookup, so format it on the
+		// stack instead of building two strings.
+		const char *component = cc->utf8->bytes;
+		const size_t component_len = strlen(component);
+		char name_buf[256];
+		std::string name_heap;
+		const char *array_name;
+		if (component[0] == '[')
+		{
+			if (component_len + 1 < sizeof(name_buf))
+			{
+				name_buf[0] = '[';
+				memcpy(name_buf + 1, component, component_len + 1);
+				array_name = name_buf;
+			}
+			else
+			{
+				name_heap = std::string("[") + component;
+				array_name = name_heap.c_str();
+			}
+		}
+		else if (component_len + 3 < sizeof(name_buf))
 		{
 			name_buf[0] = '[';
-			memcpy(name_buf + 1, component, component_len + 1);
+			name_buf[1] = 'L';
+			memcpy(name_buf + 2, component, component_len);
+			name_buf[2 + component_len] = ';';
+			name_buf[3 + component_len] = '\0';
 			array_name = name_buf;
 		}
 		else
 		{
-			name_heap = std::string("[") + component;
+			name_heap = "[L" + std::string(component) + ";";
 			array_name = name_heap.c_str();
 		}
-	}
-	else if (component_len + 3 < sizeof(name_buf))
-	{
-		name_buf[0] = '[';
-		name_buf[1] = 'L';
-		memcpy(name_buf + 2, component, component_len);
-		name_buf[2 + component_len] = ';';
-		name_buf[3 + component_len] = '\0';
-		array_name = name_buf;
-	}
-	else
-	{
-		name_heap = "[L" + std::string(component) + ";";
-		array_name = name_heap.c_str();
-	}
-	lpClass array_class = NULL;
-	if (!FindClassOrError(class_loader, array_name, array_class))
-	{
-		return false;
+		if (!FindClassOrError(class_loader, array_name, array_class))
+		{
+			return false;
+		}
+		cc->resolved_array_class.store(array_class, std::memory_order_release);
 	}
 
 	Slot slot;
