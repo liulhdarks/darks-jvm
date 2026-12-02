@@ -351,6 +351,15 @@ bool ResolveInstanceField(lpClassLoader loader, FieldRefConstant *frc, lpField &
 	{
 		return true;
 	}
+	// Symbol resolution walks and may load class metadata (and can run a
+	// <clinit>), so the one-time slow path still serializes on VMLock; the
+	// resolved field is then read lock-free.
+	VMLock lk;
+	field = frc->resolved_field.load(std::memory_order_acquire);
+	if (field)
+	{
+		return true;
+	}
 	lpClass target = NULL;
 	if (!ResolveClassConstant(loader, frc->clazz, target, true))
 	{
@@ -380,6 +389,17 @@ bool ResolveInstanceField(lpClassLoader loader, FieldRefConstant *frc, lpField &
 bool ResolveStaticField(lpClassLoader loader, FieldRefConstant *frc,
                         lpField &field, lpFieldValue &value)
 {
+	field = frc->resolved_field.load(std::memory_order_acquire);
+	value = frc->resolved_static_value.load(std::memory_order_acquire);
+	if (field && value)
+	{
+		return true;
+	}
+	// First access resolves the field, initialises its declaring class and
+	// creates the default FieldValue.  Serialize that slow path: two creators
+	// would make AddStaticField delete the loser's FieldValue.  Once published,
+	// readers use the cached field and storage without the lock.
+	VMLock lk;
 	field = frc->resolved_field.load(std::memory_order_acquire);
 	value = frc->resolved_static_value.load(std::memory_order_acquire);
 	if (field && value)
@@ -6421,7 +6441,6 @@ bool SetArrayException(const char *class_name, const std::string &message)
 
 bool StackFrame::SetArrayIndex(int value_slots)
 {
-	VMLock lk;
 	Slot value_low;
 	Slot value_high;
 	Slot index_slot;
@@ -6504,7 +6523,6 @@ bool StackFrame::SetArrayIndex(int value_slots)
 
 bool StackFrame::LoadArray(DATA_TYPE data_type)
 {
-	VMLock lk;
 	Slot ary, index_slot;
 	op_stack->top(0, index_slot);
 	op_stack->top(1, ary);
@@ -6606,7 +6624,6 @@ bool StackFrame::LoadArray(DATA_TYPE data_type)
 
 bool StackFrame::ArrayLength()
 {
-	VMLock lk;
 	Slot slot;
 	op_stack->top(0, slot);
 	LPOBJECT_REF obj_ref = slot.heapPtr;
@@ -6633,7 +6650,6 @@ bool StackFrame::ArrayLength()
 
 bool StackFrame::PutStatic(U2 index)
 {
-	VMLock lk;
 	FieldRefConstant *frc = (FieldRefConstant*) clazz->const_pool->GetConstant(index);
 	if (!frc)
 	{
@@ -6685,7 +6701,6 @@ bool StackFrame::PutStatic(U2 index)
 
 bool StackFrame::GetStatic(U2 index)
 {
-	VMLock lk;
 	FieldRefConstant *frc = (FieldRefConstant*) clazz->const_pool->GetConstant(index);
 	if (!frc)
 	{
@@ -6721,7 +6736,6 @@ bool StackFrame::GetStatic(U2 index)
 
 bool StackFrame::GetField(U2 index)
 {
-	VMLock lk;
 	FieldRefConstant *frc = (FieldRefConstant*) clazz->const_pool->GetConstant(index);
 	if (!frc)
 	{
@@ -6791,7 +6805,6 @@ bool StackFrame::GetField(U2 index)
 
 bool StackFrame::PutField(U2 index)
 {
-	VMLock lk;
 	FieldRefConstant *frc = (FieldRefConstant*) clazz->const_pool->GetConstant(index);
 	if (!frc)
 	{
