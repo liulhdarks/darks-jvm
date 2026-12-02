@@ -243,10 +243,23 @@ bool ClassIsAssignableDepth(lpClass target, lpClass src, int depth)
 			// Interfaces are parsed lazily and may be defined by an
 			// application loader, so resolve them through the defining
 			// class's own loader before falling back to the boot loader.
-			lpClass iface = ResolveInterface(c->classloader, iname);
+			// The result is cached on the class-file constant: a type check
+			// runs for every checkcast/instanceof, and asking the loader
+			// again for an interface that is already loaded took the class
+			// lock each time.
+			lpClass iface = ic->resolved_class.load(std::memory_order_acquire);
 			if (!iface)
 			{
-				iface = FindClassSafe(iname);
+				iface = ResolveInterface(c->classloader, iname);
+				if (!iface)
+				{
+					iface = FindClassSafe(iname);
+				}
+				if (iface)
+				{
+					ic->resolved_class.store(iface,
+					                          std::memory_order_release);
+				}
 			}
 			if (iface && ClassIsAssignableDepth(target, iface, depth - 1))
 			{
