@@ -4205,31 +4205,57 @@ bool IsVarHandleAccessMode(const char *name)
 	return false;
 }
 
-} // namespace
-
-bool StackFrame::IsPolymorphicCallSite(MethodRefConstant *method_ref)
+// Call-site classification: 0 = unknown, -1 = not polymorphic, 1 = MethodHandle,
+// 2 = VarHandle.  The owner and name come from the class file and never change,
+// so the two strcmp that used to run on every invoke are paid once per site.
+// The per-invoke path is just the cached load in CachedPolymorphicKind; this
+// slow classifier runs only for a site that has not been classified yet.
+DARKS_NOINLINE int ClassifyPolymorphicCallSite(MethodRefConstant *method_ref)
 {
 	if (!method_ref || !method_ref->clazz || !method_ref->nameType ||
 	    !method_ref->nameType->nameUtf8 || !method_ref->nameType->descUtf8)
 	{
-		return false;
+		return -1;
 	}
 	const char *owner = method_ref->clazz->GetName();
 	const char *name = method_ref->nameType->nameUtf8->bytes;
 	if (!owner || !name)
 	{
-		return false;
+		return -1;
 	}
+	int kind = -1;
 	if (strcmp(owner, "java/lang/invoke/MethodHandle") == 0)
 	{
-		return strcmp(name, "invoke") == 0 || strcmp(name, "invokeExact") == 0 ||
-		       strcmp(name, "invokeBasic") == 0;
+		if (strcmp(name, "invoke") == 0 || strcmp(name, "invokeExact") == 0 ||
+		    strcmp(name, "invokeBasic") == 0)
+		{
+			kind = 1;
+		}
 	}
-	if (strcmp(owner, "java/lang/invoke/VarHandle") == 0)
+	else if (strcmp(owner, "java/lang/invoke/VarHandle") == 0 &&
+	         IsVarHandleAccessMode(name))
 	{
-		return IsVarHandleAccessMode(name);
+		kind = 2;
 	}
-	return false;
+	method_ref->cached_poly_kind.store(kind, std::memory_order_relaxed);
+	return kind;
+}
+
+static DARKS_ALWAYS_INLINE int CachedPolymorphicKind(MethodRefConstant *method_ref)
+{
+	int kind = method_ref->cached_poly_kind.load(std::memory_order_relaxed);
+	if (DARKS_UNLIKELY(kind == 0))
+	{
+		kind = ClassifyPolymorphicCallSite(method_ref);
+	}
+	return kind;
+}
+
+} // namespace
+
+bool StackFrame::IsPolymorphicCallSite(MethodRefConstant *method_ref)
+{
+	return method_ref && CachedPolymorphicKind(method_ref) > 0;
 }
 
 bool StackFrame::BoxPolymorphicValue(DATA_TYPE type, Slot low, Slot high,
@@ -4280,7 +4306,7 @@ bool StackFrame::BoxPolymorphicValue(DATA_TYPE type, Slot low, Slot high,
 	return true;
 }
 
-bool StackFrame::ExecutePolymorphic(MethodRefConstant *method_ref)
+bool StackFrame::ExecutePolymorphic(MethodRefConstant *method_ref, int kind)
 {
 	const char *owner = method_ref->clazz->GetName();
 	const char *name = method_ref->nameType->nameUtf8->bytes;
@@ -4382,7 +4408,7 @@ bool StackFrame::ExecutePolymorphic(MethodRefConstant *method_ref)
 		}
 	}
 
-	bool is_var_handle = strcmp(owner, "java/lang/invoke/VarHandle") == 0;
+	bool is_var_handle = kind == 2;
 	const char *bridge_class_name = is_var_handle
 		? "java/lang/invoke/VarHandle" : "java/lang/invoke/MethodHandle";
 	const char *bridge_sig = is_var_handle
@@ -4466,9 +4492,10 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 			"java/lang/NoSuchMethodError", "invalid method constant index");
 		return false;
 	}
-	if (IsPolymorphicCallSite(method_ref))
+	int poly_kind = CachedPolymorphicKind(method_ref);
+	if (DARKS_UNLIKELY(poly_kind > 0))
 	{
-		return ExecutePolymorphic(method_ref);
+		return ExecutePolymorphic(method_ref, poly_kind);
 	}
 	// Array classes have no parsed method table, so the generated
 	// `$VALUES.clone()` in enum values() (and manual array copying) is

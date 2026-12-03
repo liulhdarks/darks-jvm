@@ -291,6 +291,11 @@ public:
 	// descriptor reports DT_ARRAY (0 = not parsed yet).  Parsing allocates a
 	// string, so the field-access bytecodes read it from here instead.
 	mutable std::atomic<int> cached_slot_type;
+	// Signature-polymorphic call-site class (0 = not classified yet, -1 = not
+	// polymorphic, 1 = MethodHandle, 2 = VarHandle).  The owner is fixed by the
+	// constant pool, so the classification is a property of this entry and is
+	// computed once instead of running strcmp on every invoke.
+	mutable std::atomic<int> cached_poly_kind;
 
 public:
 	FieldRefConstant() : Constant(FIELDREF_CONSTANT, (LPSTR)"Fieldref")
@@ -305,6 +310,7 @@ public:
 		cached_receiver_class.store(NULL);
 		cached_method.store(NULL);
 		cached_slot_type.store(0);
+		cached_poly_kind.store(0);
 	}
 
 	FieldRefConstant(ConstantEnum tag, LPSTR flag) : Constant(tag, flag)
@@ -319,6 +325,7 @@ public:
 		cached_receiver_class.store(NULL);
 		cached_method.store(NULL);
 		cached_slot_type.store(0);
+		cached_poly_kind.store(0);
 	}
 
 	~FieldRefConstant()
