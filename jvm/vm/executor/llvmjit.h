@@ -24,13 +24,22 @@
 // any bytecode boundary after a call, yield or caught exception.
 //
 // Configuration (read once per process):
-//   DARKS_JVM_LLVM_JIT=1|on|true       enable (default: disabled)
+//   DARKS_JVM_LLVM_JIT=0|off|false|no  disable the tier (default: enabled when
+//                                      the LLVM tier was built)
 //   DARKS_JVM_LLVM_JIT_THRESHOLD=N     invocations before compiling (default 50)
 //   DARKS_JVM_LLVM_JIT_MIN_WORK=N      interpreted bytecodes before compiling
-//                                      (default 20000, 0 disables the floor)
+//                                      (default 500000, 0 disables the floor)
 //   DARKS_JVM_LLVM_JIT_MAX_CODE=N      largest bytecode length that is
 //                                      compiled (default 2048)
 //   DARKS_JVM_LLVM_JIT_VERBOSE=1       log compiled/fallback decisions
+//   DARKS_JVM_LLVM_JIT_SYNC=1          compile on the caller (test hook)
+//
+// The defaults are the finished tiering: a method must be called 50 times and
+// have run at least 500000 interpreted bytecodes (about one compilation's
+// worth of dispatch) before the background compiler sees it, and bodies above
+// 2048 bytes stay interpreted.  Together they compile ~600 methods during a
+// petclinic cold start instead of ~2300, which is what keeps the startup cost
+// of the default-on tier below the work it saves.
 namespace darksllvm {
 
 // Signature of the generated body.

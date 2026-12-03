@@ -78,10 +78,14 @@ ProgramPool &GetProgramPool()
 
 bool ReadEnabled()
 {
+	// The tier is on unless the environment turns it off.  A build without the
+	// LLVM tier compiles Enabled() to false, so this only sets the runtime
+	// default; DARKS_JVM_LLVM_JIT=0 still selects the interpreter for tests and
+	// for a deployment that wants the deterministic single-tier profile.
 	const char *value = getenv("DARKS_JVM_LLVM_JIT");
 	if (!value || !value[0])
 	{
-		return false;
+		return true;
 	}
 	if (strcmp(value, "0") == 0 || strcmp(value, "off") == 0 ||
 	    strcmp(value, "false") == 0 || strcmp(value, "no") == 0)
@@ -1659,11 +1663,12 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why,
 	ns_build = NsSince(started);
 	prof_line.build = ns_build;
 
-	// Codegen through the one shared LLJIT is serialised.  Once callers become
-	// eligible a cold start compiles many methods from several carrier threads
-	// at once, and concurrent codegen corrupted the shared target/assembler
-	// state (SIGILL/SIGSEGV inside libLLVM).  Each method is compiled once, and
-	// the tier is opt-in, so the lock stays off the steady-state path.
+	// Codegen through the one shared LLJIT is serialised.  A cold start
+	// compiles many methods from several carrier threads at once, and
+	// concurrent codegen corrupted the shared target/assembler state
+	// (SIGILL/SIGSEGV inside libLLVM).  Each method is compiled once, and the
+	// background worker is the single owner in the default path, so the lock
+	// stays off the mutator's path.
 	static std::mutex compile_mutex;
 	std::lock_guard<std::mutex> compile_lock(compile_mutex);
 
