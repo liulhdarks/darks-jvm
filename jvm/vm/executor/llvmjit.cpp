@@ -3,12 +3,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -63,20 +66,14 @@ struct ProgramPool
 {
 	std::mutex mutex;
 	std::vector<Program *> programs;
-
-	~ProgramPool()
-	{
-		for (size_t i = 0; i < programs.size(); i++)
-		{
-			delete programs[i];
-		}
-	}
 };
 
 ProgramPool &GetProgramPool()
 {
-	static ProgramPool pool;
-	return pool;
+	// Process-lifetime: the background compiler may still publish a program
+	// while exit handlers run, so the pool must not be torn down at exit.
+	static ProgramPool *pool = new ProgramPool();
+	return *pool;
 }
 
 bool ReadEnabled()
@@ -176,6 +173,15 @@ int ReadMaxCode()
 bool Verbose()
 {
 	const char *value = getenv("DARKS_JVM_LLVM_JIT_VERBOSE");
+	return value && value[0] && strcmp(value, "0") != 0;
+}
+
+// Deterministic tests assert the compiled/fallback lines, so they can ask for
+// the old in-line compilation.  Production keeps compilation on the background
+// worker and lets the caller keep interpreting its method.
+bool SynchronousCompile()
+{
+	const char *value = getenv("DARKS_JVM_LLVM_JIT_SYNC");
 	return value && value[0] && strcmp(value, "0") != 0;
 }
 
@@ -1730,12 +1736,131 @@ bool CompileAndPublish(lpMethod method, Program *program, std::string &why,
 	return program->entry != NULL;
 }
 
+// One background compiler owns the shared LLJIT.  A caller that makes a method
+// hot only queues it and keeps interpreting, so a compilation never stalls the
+// coroutine that happened to cross the threshold.  The job keeps the method
+// alive: class metadata is a permanent GC root and methods are never freed.
+struct CompileQueue
+{
+	std::mutex mutex;
+	std::condition_variable ready;
+	std::deque<lpMethod> jobs;
+	std::thread worker;
+	bool stopping = false;
+};
+
+CompileQueue &GetCompileQueue()
+{
+	static CompileQueue *queue = new CompileQueue();
+	return *queue;
+}
+
+// Stops the worker and waits for it to finish the jobs already queued.  The VM
+// calls this before it frees class metadata: a queued job refers to a method
+// whose constant pool is gone after teardown, and compiling it there crashed
+// LLVM's code generator.  Draining while the VM is still alive keeps the async
+// path deterministic (a method that became hot is compiled or falls back) and
+// only costs the shutdown, never the request path.
+void StopCompileWorker()
+{
+	CompileQueue &queue = GetCompileQueue();
+	{
+		std::lock_guard<std::mutex> lock(queue.mutex);
+		queue.stopping = true;
+	}
+	queue.ready.notify_all();
+	if (queue.worker.joinable())
+	{
+		queue.worker.join();
+	}
+}
+
+void CompileWorker()
+{
+	CompileQueue &queue = GetCompileQueue();
+	for (;;)
+	{
+		lpMethod method = NULL;
+		{
+			std::unique_lock<std::mutex> lock(queue.mutex);
+			queue.ready.wait(lock, [&queue]
+			{
+				return queue.stopping || !queue.jobs.empty();
+			});
+			if (queue.stopping && queue.jobs.empty())
+			{
+				break;
+			}
+			method = queue.jobs.front();
+			queue.jobs.pop_front();
+		}
+		const unsigned int hits =
+			method->llvm_hit_count.load(std::memory_order_relaxed);
+		Program *program = new Program();
+		program->entry = NULL;
+		std::string why;
+		if (!CompileAndPublish(method, program, why, hits))
+		{
+			delete program;
+			method->llvm_state.store(3, std::memory_order_release);
+			if (Verbose())
+			{
+				fprintf(stderr, "[llvmjit] fallback %s (%s)\n",
+					MethodName(method).c_str(), why.c_str());
+			}
+			continue;
+		}
+		{
+			ProgramPool &pool = GetProgramPool();
+			std::lock_guard<std::mutex> lock(pool.mutex);
+			pool.programs.push_back(program);
+		}
+		// Publish the program before advertising the compiled state.
+		method->llvm_program.store(program, std::memory_order_release);
+		method->llvm_state.store(2, std::memory_order_release);
+		if (Verbose())
+		{
+			fprintf(stderr, "[llvmjit] compiled %s\n",
+				MethodName(method).c_str());
+		}
+	}
+}
+
+void EnqueueCompile(lpMethod method)
+{
+	// Backstop for an exit that never reaches VMContext::destroy; the normal
+	// shutdown goes through darksllvm::Shutdown below.
+	static std::once_flag once;
+	std::call_once(once, []
+	{
+		std::atexit(StopCompileWorker);
+	});
+	CompileQueue &queue = GetCompileQueue();
+	{
+		std::lock_guard<std::mutex> lock(queue.mutex);
+		// Tests may initialise and destroy more than one VM in a process, so a
+		// queue stopped by the previous instance starts a fresh worker.
+		if (!queue.worker.joinable())
+		{
+			queue.stopping = false;
+			queue.worker = std::thread(CompileWorker);
+		}
+		queue.jobs.push_back(method);
+	}
+	queue.ready.notify_one();
+}
+
 } // namespace
 
 bool Enabled()
 {
 	static const bool enabled = ReadEnabled();
 	return enabled;
+}
+
+void Shutdown()
+{
+	StopCompileWorker();
 }
 
 const Program *Acquire(lpMethod method)
@@ -1778,6 +1903,14 @@ const Program *Acquire(lpMethod method)
 	{
 		return expected == 2
 			? method->llvm_program.load(std::memory_order_acquire) : NULL;
+	}
+	if (!SynchronousCompile())
+	{
+		// Keep interpreting this invocation; the worker publishes the program
+		// for the next one.  A compile takes milliseconds while the method that
+		// just became hot may be on a latency-sensitive startup path.
+		EnqueueCompile(method);
+		return NULL;
 	}
 	Program *program = new Program();
 	program->entry = NULL;
@@ -1822,6 +1955,10 @@ const Program *Acquire(lpMethod method)
 {
 	(void)method;
 	return NULL;
+}
+
+void Shutdown()
+{
 }
 
 } // namespace darksllvm

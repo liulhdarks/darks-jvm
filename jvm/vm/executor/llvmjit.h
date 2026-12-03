@@ -81,4 +81,10 @@ bool Enabled();
 // hot.  NULL when disabled, unsupported, or not compiled yet.
 const Program *Acquire(lpMethod method);
 
+// Stops the background compiler, finishing the jobs already queued, and waits
+// for the worker.  The VM calls this before it frees class metadata: a queued
+// method's bytecode and constant pool are not valid afterwards.  A later
+// Acquire() after a new VM has been set up starts the worker again.
+void Shutdown();
+
 } // namespace darksllvm

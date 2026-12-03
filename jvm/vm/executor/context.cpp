@@ -2,6 +2,7 @@
 #include "context.h"
 #include "methodarea.h"
 #include "scheduler.h"
+#include "llvmjit.h"
 
 lpObjectHeap VMContext::object_heap = NULL;
 lpClassLoader VMContext::bootstrap_classloader = NULL;
@@ -57,8 +58,12 @@ bool VMContext::initialize()
 
 bool VMContext::destroy()
 {
-	// Stop coroutine workers before tearing down the heap they reference.
+	// Stop coroutine workers before tearing down the heap they reference, so no
+	// Java thread can make a new method hot once the compiler below stops.
 	Scheduler::Instance().Shutdown();
+	// The tier-2 compiler runs on its own thread and reads method bytecode and
+	// constant pools; stop it before this teardown frees them.
+	darksllvm::Shutdown();
 	// Class statics belong to this VM instance; drop them before the heap
 	// so the field values do not outlive the objects they point to.
 	MethodArea::ClearStaticFields();
