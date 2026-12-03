@@ -131,8 +131,13 @@ private:
 	EventNotify ExecuteCode();
 
 	// Prologue shared by the interpreter and the JIT loop (safepoints,
-	// coroutine events, last_pc bookkeeping).
+	// pending coroutine events, last_pc bookkeeping).
 	EventNotify BeginInstruction();
+
+	// Cooperative preemption.  Runs on loop back edges only: a method that
+	// does not branch backwards runs a bounded straight-line stretch, so the
+	// per-instruction check the prologue used to carry is not needed.
+	EventNotify CheckFairness();
 
 	EventNotify Interpret();
 

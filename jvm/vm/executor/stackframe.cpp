@@ -571,6 +571,8 @@ bool ResolveClassConstant(lpClassLoader loader, ClassConstant *cc, lpClass &out,
 
 StackFrame::StackFrame()
 {
+	pc = 0;
+	last_pc = -1;
 	inited = false;
 	op_stack = NULL;
 	local_var_table = NULL;
@@ -598,6 +600,8 @@ StackFrame::StackFrame(lpThreadStack thread_stack, lpClass clazz, lpMethod metho
 	this->method = method;
 	this->class_loader = class_loader;
 	this->thread_stack = thread_stack;
+	pc = 0;
+	last_pc = -1;
 	inited = false;
 	op_stack = NULL;
 	local_var_table = NULL;
@@ -686,6 +690,7 @@ void StackFrame::init(lpVariant vars, int count)
 		op_stack = new (base + sizeof(StackFrame))
 			OperStack(max_stack, block_op_slots);
 		op_stack->debug_method = method->fullName ? method->fullName : "?";
+		op_stack->debug_owner = this;
 		local_var_table = new (base + sizeof(StackFrame) + sizeof(OperStack))
 			LocalVarTable(max_local, block_lv_slots);
 	}
@@ -701,6 +706,7 @@ void StackFrame::init(lpVariant vars, int count)
 		}
 		op_stack = new (op_mem) OperStack(max_stack);
 		op_stack->debug_method = method->fullName ? method->fullName : "?";
+		op_stack->debug_owner = this;
 		local_var_table = new (lv_mem) LocalVarTable(max_local);
 	}
 	for (int i = 0; i < count; i++)
@@ -791,47 +797,50 @@ EventNotify StackFrame::BeginInstruction()
 	{
 		return EN_EXCEPTION;
 	}
-	if (thread_stack && thread_stack->injected_exception)
+	lpThreadStack ts = thread_stack;
+	if (DARKS_UNLIKELY(ts && (ts->injected_exception || ts->yield_pending)))
 	{
-		// A blocking call was interrupted (or a monitor grant carried an
-		// exception).  Raise it at the suspended call site so that ordinary
-		// exception-table unwinding (including finally blocks) runs.
-		VMContext::pending_exception = thread_stack->injected_exception;
-		thread_stack->injected_exception = NULL;
-		return ExceptionEvent();
-	}
-	if (thread_stack && thread_stack->yield_pending)
-	{
-		// A blocking primitive or contended monitor parked this coroutine from
-		// inside an instruction handler that reported success; suspend now.
-		thread_stack->yield_pending = false;
+		// One test covers both pending events so the common path pays a
+		// single branch.
+		if (ts->injected_exception)
+		{
+			// A blocking call was interrupted (or a monitor grant carried
+			// an exception).  Raise it at the suspended call site so that
+			// ordinary exception-table unwinding (including finally blocks)
+			// runs.
+			VMContext::pending_exception = ts->injected_exception;
+			ts->injected_exception = NULL;
+			return ExceptionEvent();
+		}
+		// A blocking primitive or contended monitor parked this coroutine
+		// from inside an instruction handler that reported success; suspend
+		// now.
+		ts->yield_pending = false;
 		return EN_YIELD;
 	}
-	if (thread_stack)
+	if (ts && --ts->safepoint_countdown <= 0)
 	{
-		if (--thread_stack->safepoint_countdown <= 0)
+		ts->safepoint_countdown = 512;
+		if (Scheduler::Instance().PollSafepoint(ts))
 		{
-			thread_stack->safepoint_countdown = 512;
-			if (Scheduler::Instance().PollSafepoint(thread_stack))
-			{
-				return EN_SAFEPOINT;
-			}
-		}
-		if (--thread_stack->fairness_countdown <= 0)
-		{
-			thread_stack->fairness_countdown = 32768;
-			if (Scheduler::Instance().FairnessYield(thread_stack))
-			{
-				return EN_YIELD;
-			}
+			return EN_SAFEPOINT;
 		}
 	}
 	last_pc = pc;
-	if (op_stack)
+	return EN_NOOP;
+}
+
+EventNotify StackFrame::CheckFairness()
+{
+	lpThreadStack ts = thread_stack;
+	if (!ts || --ts->fairness_countdown > 0)
 	{
-		// The method is fixed for the frame (set once in init); only the
-		// program counter changes between instructions.
-		op_stack->debug_pc = pc;
+		return EN_NOOP;
+	}
+	ts->fairness_countdown = 32768;
+	if (Scheduler::Instance().FairnessYield(ts))
+	{
+		return EN_YIELD;
 	}
 	return EN_NOOP;
 }
@@ -1682,6 +1691,14 @@ EventNotify StackFrame::ExecuteJit(const darksjit::Program *program)
 			pc = insn.pc;
 			return Interpret();
 		}
+		if (pc <= insn.pc)
+		{
+			EventNotify fairness = CheckFairness();
+			if (fairness != EN_NOOP)
+			{
+				return fairness;
+			}
+		}
 	}
 }
 
@@ -1729,6 +1746,10 @@ int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
 		op_stack->setIndex(operand_index);
 	}
 	EventNotify event = BeginInstruction();
+	if (event == EN_NOOP)
+	{
+		event = CheckFairness();
+	}
 	*exit_pc = pc;
 	*exit_op = op_stack ? op_stack->size() : 0;
 	if (event == EN_NOOP && pc != target_pc)
@@ -3218,6 +3239,16 @@ VMContext::pending_exception = CreateJavaException(
 			throw new VMExecutorException(msg);
 		}
 		break;
+	}
+	if (pc <= last_pc)
+	{
+		// Loop back edge: this is where the cooperative time slice is
+		// consumed, so straight-line instructions pay nothing for it.
+		EventNotify fairness = CheckFairness();
+		if (fairness != EN_NOOP)
+		{
+			return fairness;
+		}
 	}
 	if (single_step)
 	{

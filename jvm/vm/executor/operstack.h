@@ -7,6 +7,8 @@
 
 #include <cstring>
 
+class StackFrame;
+
 // The hot operand-stack operations are a bounds test and an 8-byte copy; the
 // diagnostics (snprintf plus a thrown exception) are what kept the compiler
 // from inlining them at ~500 interpreter sites.  Keep the failure paths out of
@@ -40,7 +42,9 @@ private:
 
 public:
 	const char *debug_method;
-	int debug_pc;
+	// Diagnostics read the live pc from the owning frame instead of paying a
+	// store per interpreted instruction.
+	const StackFrame *debug_owner;
 
 public:
 	OperStack(int init_size)
@@ -62,7 +66,7 @@ public:
 		}
 		index = 0;
 		debug_method = NULL;
-		debug_pc = -1;
+		debug_owner = NULL;
 	}
 
 	// Slots live in the frame block; StackFrame zeroes them and frees the
@@ -75,7 +79,7 @@ public:
 		slots_borrowed = true;
 		index = 0;
 		debug_method = NULL;
-		debug_pc = -1;
+		debug_owner = NULL;
 	}
 
 	~OperStack()
