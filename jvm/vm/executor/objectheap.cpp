@@ -3160,18 +3160,3 @@ bool ObjectHeap::NewStringObject(unsigned short *data, int length, LPOBJECT_REF 
 	return true;
 }
 
-bool ObjectHeap::GetObject(OBJECT_REF obj_ref, lpObject &obj)
-{
-	// Lock-free: the slot table publishes a chunk, then the slot, then the
-	// size with release stores, and a mutator only looks up a reference it
-	// holds on its own operand stack, which the collector treats as a root.
-	// Taking VMLock here serialized every field and array read on every
-	// worker.
-	obj = NULL;
-	if (obj_ref <= 0)
-	{
-		return false;
-	}
-	obj = objs[static_cast<size_t>(obj_ref)];
-	return obj != NULL;
-}

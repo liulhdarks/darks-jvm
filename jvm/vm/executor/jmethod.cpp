@@ -128,19 +128,23 @@ const MethodDescriptor *Method::GetDescriptor()
 		delete fresh;
 		return NULL;
 	}
+	int local_offset = 0;
 	for (size_t i = 0; i < fresh->arg_types.size(); i++)
 	{
 		const TypeDesc &arg = fresh->arg_types[i];
-		if (arg.check_array)
+		int width = 1;
+		if (!arg.check_array &&
+		    (arg.data_type == DT_LONG || arg.data_type == DT_DOUBLE))
 		{
-			fresh->arg_slots += 1;
+			width = 2;
 		}
-		else
-		{
-			fresh->arg_slots += (arg.data_type == DT_LONG ||
-			                     arg.data_type == DT_DOUBLE) ? 2 : 1;
-		}
+		MethodDescriptor::ArgSlot entry;
+		entry.offset = local_offset;
+		entry.width = width;
+		fresh->arg_layout.push_back(entry);
+		local_offset += width;
 	}
+	fresh->arg_slots = local_offset;
 	MethodDescriptor *expected = NULL;
 	if (!descriptor.compare_exchange_strong(expected, fresh,
 	                                        std::memory_order_release,

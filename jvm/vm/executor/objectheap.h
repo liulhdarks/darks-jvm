@@ -931,7 +931,21 @@ private:
 	bool CreateArrayDimension(lpClass array_class, LPINT32 nums, int level, int count,
 	                          LPOBJECT_REF &object_ref);
 
-	bool GetObject(OBJECT_REF obj_ref, lpObject &obj);
+	// Reference -> object.  This is the hot path of every field, array and
+	// dispatch-receiver access, so it is inline: callers skip the call and
+	// the duplicate null test.  The slot lookup itself is lock-free (see
+	// SlotTable).
+	bool GetObject(OBJECT_REF obj_ref, lpObject &obj)
+	{
+		if (obj_ref <= 0)
+		{
+			obj = NULL;
+			return false;
+		}
+		lpObject found = objs[static_cast<size_t>(obj_ref)];
+		obj = found;
+		return found != NULL;
+	}
 
 	// Triggers a collection when the live heap size reaches the threshold.
 	void MaybeGC();

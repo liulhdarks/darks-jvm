@@ -15,11 +15,25 @@ namespace darksllvm { struct Program; }
 // invocation (and by reflection/JNI call paths).
 struct MethodDescriptor
 {
+	// Where one declared argument lands in the callee's local variables.
+	struct ArgSlot
+	{
+		// First local slot, counted from the receiver (or from local 0 for a
+		// static method).
+		int offset;
+		// Local slots the argument occupies: 1, or 2 for long/double.
+		int width;
+	};
+
 	std::vector<TypeDesc> arg_types;
 	TypeDesc result_desc;
 	// Operand-stack slots occupied by the arguments; dispatch needs this on
 	// every call and it never changes.
 	int arg_slots;
+	// Argument layout in declaration order, built with the descriptor.  The
+	// call-frame move (StackFrame::StackToLocal) walks this instead of
+	// re-deriving widths and local offsets from the TypeDesc vector.
+	std::vector<ArgSlot> arg_layout;
 };
 
 class JVM_API Method : public CommonAttributes

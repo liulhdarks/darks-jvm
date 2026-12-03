@@ -673,7 +673,6 @@ void StackFrame::init(lpVariant vars, int count)
 	code_length = method->code_attr->code_length;
 	int max_local = method->code_attr->max_local;
 	int max_stack = method->code_attr->max_stack;
-	const int op_slots = max_stack > 0 ? max_stack : 1;
 	const int lv_slots = max_local > 0 ? max_local : 1;
 	// Frames take these two objects and their slot arrays from the
 	// size-class pool, which is where the per-call malloc traffic came from.
@@ -681,11 +680,10 @@ void StackFrame::init(lpVariant vars, int count)
 	// counts fit a pool class.
 	if (frame_block)
 	{
-		// Both slot arrays are contiguous, so one clear covers them; the
-		// root scan reads the whole capacity, so a reused block must be
-		// clean.
-		memset(block_op_slots, 0,
-		       sizeof(Slot) * static_cast<size_t>(op_slots + lv_slots));
+		// The root scan walks every local slot, so a reused block must have
+		// its locals cleared.  Operand slots are scanned only up to the live
+		// depth and are written before they are read, so they need no clear.
+		memset(block_lv_slots, 0, sizeof(Slot) * static_cast<size_t>(lv_slots));
 		char *base = static_cast<char *>(frame_block);
 		op_stack = new (base + sizeof(StackFrame))
 			OperStack(max_stack, block_op_slots);
@@ -4917,7 +4915,7 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 	// untouched; a failure inside the inlined body (NPE, missing field) sets a
 	// pending exception that must be propagated.
 	if (type != STATIC_METHOD && !VMContext::pending_exception &&
-	    TryInline(clazz, method, type_desc, result_desc))
+	    TryInline(clazz, method, desc))
 	{
 		return true;
 	}
@@ -4944,13 +4942,8 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		}
 		else
 		{
-			int arg_slots = 0;
-			for (size_t ti = 0; ti < type_desc.size(); ti++)
-			{
-				arg_slots += SlotWidth(type_desc[ti]);
-			}
 			Slot recv;
-			op_stack->top(arg_slots, recv);
+			op_stack->top(desc->arg_slots, recv);
 			if (!recv.heapPtr)
 			{
 				VMContext::pending_exception = CreateJavaException(
@@ -4987,9 +4980,14 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 // recognised once per Method by AnalyzeInline and cached in the method's
 // atomics, so the hot path is a single acquire load.
 bool StackFrame::TryInline(lpClass declaring, lpMethod method,
-                           const vector<TypeDesc> &type_desc,
-                           const TypeDesc &result_desc)
+                           const MethodDescriptor *desc)
 {
+	if (!desc)
+	{
+		return false;
+	}
+	const vector<TypeDesc> &type_desc = desc->arg_types;
+	const TypeDesc &result_desc = desc->result_desc;
 	(void)declaring;
 	if (!method || method->isStatic() || method->isSpecial())
 	{
@@ -5016,11 +5014,7 @@ bool StackFrame::TryInline(lpClass declaring, lpMethod method,
 		return false;
 	}
 
-	int arg_slots = 0;
-	for (size_t ti = 0; ti < type_desc.size(); ti++)
-	{
-		arg_slots += SlotWidth(type_desc[ti]);
-	}
+	const int arg_slots = desc->arg_slots;
 
 	lpField field = NULL;
 	int field_type = 0;
@@ -5236,7 +5230,7 @@ bool StackFrame::ExecuteNormalMethod(lpClass clazz, lpMethod method,
 		pending_sync_class = NULL;
 	}
 
-	return StackToLocal(frame, type_desc, !method->isStatic());
+	return StackToLocal(frame, method->GetDescriptor(), !method->isStatic());
 }
 
 bool StackFrame::ExecuteNativeMethod(lpClass clazz, lpMethod method,
@@ -6375,128 +6369,43 @@ bool StackFrame::InvokeProxy(lpObject object, lpMethod call_method,
 	return true;
 }
 
-bool StackFrame::StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
+bool StackFrame::StackToLocal(lpStackFrame frame, const MethodDescriptor *desc,
                               bool this_var)
 {
-	// Arguments are reversed through a temporary LIFO.  Keeping that LIFO in
-	// a pool block cost two pool operations for every call, including calls
-	// with no arguments; the usual argument lists fit in a stack buffer.
-	// Slot has a user-provided constructor, so a Slot array would clear 256
-	// bytes per call; the transfer only moves 8-byte values.
-	struct TempSlots
+	if (!desc)
 	{
-		LONG64 *slots;
-		int index;
-		TempSlots(LONG64 *s) : slots(s), index(0) {}
-		void push(Slot v) { memcpy(&slots[index++], &v, sizeof(Slot)); }
-		bool pop(Slot &v)
-		{
-			if (index <= 0)
-			{
-				return false;
-			}
-			memcpy(&v, &slots[--index], sizeof(Slot));
-			return true;
-		}
-	};
-	static_assert(sizeof(Slot) == sizeof(LONG64), "Slot must be 8 bytes");
-
-	Slot s1, s2;
-	int count = type_desc.size();
-	enum { kInlineArgSlots = 32 };
-	LONG64 inline_slots[kInlineArgSlots];
-	const int need = count * 2;
-	LONG64 *arg_slots = inline_slots;
-	LONG64 *heap_slots = NULL;
-	if (need > kInlineArgSlots)
-	{
-		heap_slots = new LONG64[need];
-		arg_slots = heap_slots;
+		return false;
 	}
-	TempSlots tmp_stack(arg_slots);
+	// The receiver sits below every argument, so arguments are popped in
+	// reverse declaration order and each one is written straight into its
+	// final local slot.  The layout is built once per Method, which removes
+	// the temporary LIFO buffer and the second pass over the descriptor.
+	Slot s1, s2;
+	const int base = this_var ? 1 : 0;
+	const int count = static_cast<int>(desc->arg_layout.size());
 	for (int i = count - 1; i >= 0; i--)
 	{
-		const TypeDesc &desc = type_desc[i];
-		DATA_TYPE data_type = desc.data_type;
-		if (desc.check_array)
+		const MethodDescriptor::ArgSlot &arg = desc->arg_layout[i];
+		const int index = base + arg.offset;
+		if (arg.width == 2)
 		{
-			data_type = DT_ARRAY;
+			// The operand stack holds the low half below the high half; a
+			// long/double local pair has the same order.
+			op_stack->pop(s2);
+			op_stack->pop(s1);
+			frame->local_var_table->set(index, s1);
+			frame->local_var_table->set(index + 1, s2);
 		}
-		switch (data_type)
+		else
 		{
-		case DT_BOOL:
-		case DT_BYTE:
-		case DT_CHAR:
-		case DT_FLOAT:
-		case DT_SHORT:
-		case DT_INT:
-		case DT_ARRAY:
-		case DT_REF:
-			if (op_stack->pop(s1))
-			{
-				tmp_stack.push(s1);
-			}
-			break;
-		case DT_LONG:
-		case DT_DOUBLE:
 			op_stack->pop(s1);
-			tmp_stack.push(s1);
-			op_stack->pop(s1);
-			tmp_stack.push(s1);
-			break;
-		default:
-			break;
+			frame->local_var_table->set(index, s1);
 		}
 	}
-	int index = 0; //帧本地变量包索引
-	//this引用出栈进帧本地变量表
 	if (this_var)
 	{
-		if (op_stack->pop(s1))
-		{
-			frame->local_var_table->set(index++, s1);
-		}
-	}
-
-	for (int i = 0; i < count; i++)
-	{
-		const TypeDesc &desc = type_desc[i];
-		DATA_TYPE data_type = desc.data_type;
-		if (desc.check_array)
-		{
-			data_type = DT_ARRAY;
-		}
-		switch (data_type)
-		{
-		case DT_BOOL:
-		case DT_BYTE:
-		case DT_CHAR:
-		case DT_FLOAT:
-		case DT_SHORT:
-		case DT_INT:
-		case DT_ARRAY:
-		case DT_REF:
-			if (tmp_stack.pop(s1))
-			{
-				frame->local_var_table->set(index++, s1);
-			}
-			break;
-		case DT_LONG:
-		case DT_DOUBLE:
-			tmp_stack.pop(s1);
-			tmp_stack.pop(s2);
-			frame->local_var_table->set(index++, s1);
-			frame->local_var_table->set(index++, s2);
-			break;
-		default:
-			break;
-		}
-	}
-
-	if (heap_slots)
-	{
-		delete[] heap_slots;
-		heap_slots = NULL;
+		op_stack->pop(s1);
+		frame->local_var_table->set(0, s1);
 	}
 	return true;
 }

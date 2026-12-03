@@ -215,14 +215,13 @@ private:
 	bool GetField(U2 index);
 	bool PutField(U2 index);
 	bool TryInline(lpClass declaring, lpMethod method,
-	               const vector<TypeDesc> &type_desc,
-	               const TypeDesc &result_desc);
+	               const MethodDescriptor *desc);
 	void TableSwitch();
 	void LookupSwitch();
 private:
 
 	double popDouble();
 	LONG64 popLong();
-	bool StackToLocal(lpStackFrame frame, const vector<TypeDesc> &type_desc,
+	bool StackToLocal(lpStackFrame frame, const MethodDescriptor *desc,
 	                  bool this_var = true);
 };
