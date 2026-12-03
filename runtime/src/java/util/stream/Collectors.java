@@ -393,6 +393,102 @@ public final class Collectors
                 }
             });
     }
+
+    public static <T> Collector<T, ?, List<T>> toUnmodifiableList()
+    {
+        return collectingAndThen(Collectors.<T>toList(),
+            new Function<List<T>, List<T>>()
+            {
+                public List<T> apply(List<T> list)
+                {
+                    return unmodifiableCheckedList(list);
+                }
+            });
+    }
+
+    public static <T> Collector<T, ?, Set<T>> toUnmodifiableSet()
+    {
+        return collectingAndThen(Collectors.<T>toSet(),
+            new Function<Set<T>, Set<T>>()
+            {
+                public Set<T> apply(Set<T> set)
+                {
+                    return unmodifiableCheckedSet(set);
+                }
+            });
+    }
+
+    public static <T, K, U> Collector<T, ?, Map<K, U>> toUnmodifiableMap(
+        final Function<? super T, ? extends K> keyMapper,
+        final Function<? super T, ? extends U> valueMapper)
+    {
+        return collectingAndThen(
+            Collectors.<T, K, U>toMap(keyMapper, valueMapper),
+            new Function<Map<K, U>, Map<K, U>>()
+            {
+                public Map<K, U> apply(Map<K, U> map)
+                {
+                    return unmodifiableChecked(map);
+                }
+            });
+    }
+
+    public static <T, K, U> Collector<T, ?, Map<K, U>> toUnmodifiableMap(
+        final Function<? super T, ? extends K> keyMapper,
+        final Function<? super T, ? extends U> valueMapper,
+        final BinaryOperator<U> mergeFunction)
+    {
+        return collectingAndThen(
+            Collectors.<T, K, U>toMap(keyMapper, valueMapper, mergeFunction),
+            new Function<Map<K, U>, Map<K, U>>()
+            {
+                public Map<K, U> apply(Map<K, U> map)
+                {
+                    return unmodifiableChecked(map);
+                }
+            });
+    }
+
+    private static <T> List<T> unmodifiableCheckedList(List<T> list)
+    {
+        for (T value : list)
+        {
+            if (value == null)
+            {
+                throw new NullPointerException("element");
+            }
+        }
+        return Collections.unmodifiableList(list);
+    }
+
+    private static <T> Set<T> unmodifiableCheckedSet(Set<T> set)
+    {
+        for (T value : set)
+        {
+            if (value == null)
+            {
+                throw new NullPointerException("element");
+            }
+        }
+        return Collections.unmodifiableSet(set);
+    }
+
+    private static <K, U> Map<K, U> unmodifiableChecked(Map<K, U> map)
+    {
+        for (Map.Entry<K, U> entry : map.entrySet())
+        {
+            if (entry.getKey() == null)
+            {
+                throw new NullPointerException("key");
+            }
+            if (entry.getValue() == null)
+            {
+                throw new NullPointerException("value");
+            }
+        }
+        return Collections.unmodifiableMap(map);
+    }
+
 }
 
 final class CollectorImpl<T, A, R> implements Collector<T, A, R>

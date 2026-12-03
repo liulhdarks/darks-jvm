@@ -82,4 +82,16 @@ public abstract class InputStream
     public void close() throws IOException
     {
     }
+
+    public byte[] readAllBytes() throws IOException
+    {
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int count;
+        while ((count = read(chunk)) > 0)
+        {
+            buffer.write(chunk, 0, count);
+        }
+        return buffer.toByteArray();
+    }
 }

@@ -170,4 +170,36 @@ public final class Files
         }
         return file.toPath();
     }
+
+    public static byte[] readAllBytes(Path path) throws IOException
+    {
+        if (path == null)
+        {
+            throw new NullPointerException("path");
+        }
+        InputStream stream = newInputStream(path);
+        try
+        {
+            return stream.readAllBytes();
+        }
+        finally
+        {
+            stream.close();
+        }
+    }
+
+    public static String readString(Path path) throws IOException
+    {
+        return readString(path, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    public static String readString(Path path, java.nio.charset.Charset charset)
+        throws IOException
+    {
+        if (charset == null)
+        {
+            throw new NullPointerException("charset");
+        }
+        return new String(readAllBytes(path), charset);
+    }
 }

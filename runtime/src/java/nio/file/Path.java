@@ -60,4 +60,14 @@ public interface Path extends Comparable<Path>, Iterable<Path>
     int hashCode();
 
     String toString();
+
+    static Path of(String first, String... more)
+    {
+        return Paths.get(first, more);
+    }
+
+    static Path of(java.net.URI uri)
+    {
+        return Paths.get(uri);
+    }
 }

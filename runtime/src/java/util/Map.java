@@ -177,4 +177,69 @@ public interface Map<K, V>
 
         int hashCode();
     }
+
+    static <K, V> Map<K, V> of()
+    {
+        return ImmutableCollections.<K, V>map(new Object[0]);
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5, K k6, V v6)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5, K k6, V v6, K k7, V v7)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5, K k6, V v6, K k7, V v7, K k8, V v8)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5, K k6, V v6, K k7, V v7, K k8, V v8, K k9, V v9)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9 });
+    }
+
+    static <K, V> Map<K, V> of(K k1, V v1, K k2, V v2, K k3, V v3, K k4, V v4, K k5, V v5, K k6, V v6, K k7, V v7, K k8, V v8, K k9, V v9, K k10, V v10)
+    {
+        return ImmutableCollections.<K, V>map(new Object[] { k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9, k10, v10 });
+    }
+
+    static <K, V> Map<K, V> ofEntries(Map.Entry<? extends K, ? extends V>... entries)
+    {
+        return ImmutableCollections.<K, V>mapEntries(entries);
+    }
+
+    static <K, V> Map.Entry<K, V> entry(K key, V value)
+    {
+        return ImmutableCollections.<K, V>entry(key, value);
+    }
 }

@@ -370,6 +370,12 @@ if(JAVAC)
                     "-DEXPECT_TEXT=coll=2:2:true:5:3:20:2:3:6:9:5:8:12:7:0:3:1:0"
                     "-DEXPECT_TEXT2=java11\ collections:\ ok" -P "${CHECK}")
 
+        add_test(NAME java11_api_gap
+            COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                    "-DARGS=-cp;${CLASSES_DIR};Jdk11ApiGap" -DEXPECT_RC=0
+                    "-DEXPECT_TEXT=jdk11 api gap checks=26 failures=0"
+                    "-DEXPECT_TEXT2=jdk11\ api\ gap:\ ok" -P "${CHECK}")
+
         add_test(NAME java11_reflect
             COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
                     "-DARGS=-cp;${CLASSES_DIR};ReflectDemo" -DEXPECT_RC=0

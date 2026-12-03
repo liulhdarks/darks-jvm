@@ -594,6 +594,10 @@ JNIEXPORT jint JNICALL Java_java_io_FileInputStream_readBytes0(JNIEnv *env, jcla
 	{
 		return -1;
 	}
+	if (length == 0)
+	{
+		return 0;
+	}
 	char *data = static_cast<char*>(env->GetArrayDirectAddress(buffer));
 	if (!data)
 	{
@@ -601,7 +605,10 @@ JNIEXPORT jint JNICALL Java_java_io_FileInputStream_readBytes0(JNIEnv *env, jcla
 	}
 	DarksDeterministic::Instance().Boundary("io.FileInputStream.read");
 	size_t read = fread(data + offset, 1, static_cast<size_t>(length), file);
-	return static_cast<jint>(read);
+	// InputStream.read(byte[],int,int) reports end of file with -1; fread
+	// reports it with 0, which callers such as readAllBytes would take for a
+	// successful empty read and retry forever.
+	return read == 0 ? -1 : static_cast<jint>(read);
 }
 
 JNIEXPORT void JNICALL Java_java_io_FileInputStream_close0(JNIEnv *, jclass, jlong handle)
