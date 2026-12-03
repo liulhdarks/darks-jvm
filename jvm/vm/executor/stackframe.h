@@ -126,6 +126,14 @@ public:
 	int JitMonitor(int target_pc, int operand_index, int op, int *exit_pc,
 	               int *exit_op);
 
+	// LLVM tier helper for getfield: runs the prologue, then resolves and
+	// performs the read directly on the frame's operand slots.  Failures go
+	// through the frame's exception tables exactly like the interpreter's
+	// getfield case, so the compiled body can keep running only when the pc
+	// advanced to next_pc.
+	int JitGetField(int target_pc, int next_pc, int cp_index,
+	                int operand_index, int *exit_pc, int *exit_op);
+
 private:
 
 	EventNotify ExecuteCode();

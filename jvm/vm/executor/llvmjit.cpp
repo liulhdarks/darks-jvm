@@ -524,6 +524,9 @@ bool Decode(const U1 *codes, int length, std::vector<Decoded> &out, std::string 
 		case _goto:
 			d.target = start + S2At(codes, start + 1);
 			break;
+		case getfield:
+			d.a = U2At(codes, start + 1);
+			break;
 		default:
 			break;
 		}
@@ -549,7 +552,8 @@ public:
 			"i32 %op_in, i32 %pc_in, i32* %exit_pc, i32* %exit_op, "
 			"i8* %frame, i32 (i8*, i32*, i32*, i32, i32)* %poll, "
 			"i32 (i8*, i32, i32, i32*, i32*)* %step, "
-			"i32 (i8*, i32, i32, i32, i32*, i32*)* %monitor) {\n";
+			"i32 (i8*, i32, i32, i32, i32*, i32*)* %monitor, "
+			"i32 (i8*, i32, i32, i32, i32, i32*, i32*)* %field_read) {\n";
 		out += "entry:\n";
 		out += "  %sp = alloca i32, align 4\n";
 		out += "  %locals8 = bitcast i8* %locals to i64*\n";
@@ -1355,10 +1359,14 @@ private:
 			EmitSwitch(d);
 			return;
 
+		case getfield:
+			EmitGetField(d);
+			return;
+
 		case invokespecial: case invokestatic: case invokevirtual:
 		case invokeinterface:
 		case invokedynamic:
-		case getfield: case putfield: case getstatic: case putstatic:
+		case putfield: case getstatic: case putstatic:
 		case ldc: case ldc_w: case ldc2_w:
 		case checkcast: case instanceof:
 		case arraylength:
@@ -1435,6 +1443,23 @@ private:
 		const std::string sp = LoadSp();
 		const std::string ev = Temp();
 		out += "  " + ev + " = call i32 %step(i8* %frame, i32 " + Int(d.pc) +
+			", i32 " + sp + ", i32* %exit_pc, i32* %exit_op)\n";
+		EmitHelperTail(d, ev);
+	}
+
+	void EmitGetField(const Decoded &d)
+	{
+		// Instance field read: the helper resolves the constant, pops the
+		// receiver, reads the slot and pushes the value.  It still runs the
+		// per-instruction prologue, so safepoints and pending coroutine
+		// events keep their usual latency.  Any failure (null receiver,
+		// resolution error) routes through the interpreter's exception
+		// tables inside the helper, so the compiled body only has to
+		// continue when the pc really advanced to d.next.
+		const std::string sp = LoadSp();
+		const std::string ev = Temp();
+		out += "  " + ev + " = call i32 %field_read(i8* %frame, i32 " +
+			Int(d.pc) + ", i32 " + Int(d.next) + ", i32 " + Int(d.a) +
 			", i32 " + sp + ", i32* %exit_pc, i32* %exit_op)\n";
 		EmitHelperTail(d, ev);
 	}

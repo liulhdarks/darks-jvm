@@ -1733,6 +1733,13 @@ int LlvmMonitor(void *frame, int target_pc, int operand_index, int op,
 	                                                    op, exit_pc, exit_op);
 }
 
+int LlvmGetField(void *frame, int target_pc, int next_pc, int cp_index,
+                 int operand_index, int *exit_pc, int *exit_op)
+{
+	return static_cast<StackFrame *>(frame)->JitGetField(
+		target_pc, next_pc, cp_index, operand_index, exit_pc, exit_op);
+}
+
 } // namespace
 
 int StackFrame::JitPoll(int *exit_pc, int *exit_op, int target_pc,
@@ -1861,6 +1868,38 @@ int StackFrame::JitMonitor(int target_pc, int operand_index, int op,
 	return static_cast<int>(event);
 }
 
+int StackFrame::JitGetField(int target_pc, int next_pc, int cp_index,
+                            int operand_index, int *exit_pc, int *exit_op)
+{
+	// Mirrors the interpreter's getfield case: the prologue runs first (so
+	// safepoints and pending coroutine events keep their timing), then the
+	// field is resolved and read.  GetField already stops at the same points
+	// the delegated instruction would; on a null receiver or a resolution
+	// failure the pending exception goes through ExceptionEvent here rather
+	// than another interpreter round trip.
+	pc = target_pc;
+	if (op_stack)
+	{
+		op_stack->setIndex(operand_index);
+	}
+	EventNotify event = BeginInstruction();
+	if (event == EN_NOOP)
+	{
+		if (GetField(static_cast<U2>(cp_index)))
+		{
+			pc = next_pc;
+		}
+		else
+		{
+			pc = next_pc;
+			event = ExceptionEvent();
+		}
+	}
+	*exit_pc = pc;
+	*exit_op = op_stack ? op_stack->size() : 0;
+	return static_cast<int>(event);
+}
+
 EventNotify StackFrame::NativeReturn(bool has_value)
 {
 	// Same hand-off as the interpreter's ireturn/areturn/_return handlers: the
@@ -1921,7 +1960,8 @@ EventNotify StackFrame::ExecuteLlvm(const darksllvm::Program *program)
 	                            local_var_table->capacity(),
 	                            op_stack->data(), op_stack->capacity(),
 	                            exit_op, pc, &exit_pc, &exit_op, this,
-	                            &LlvmPoll, &LlvmStep, &LlvmMonitor);
+	                            &LlvmPoll, &LlvmStep, &LlvmMonitor,
+	                            &LlvmGetField);
 	pc = exit_pc;
 	op_stack->setIndex(exit_op);
 	if (status == EN_KEEP)

@@ -76,7 +76,11 @@ typedef int (*Entry)(void *locals, int local_cap, void *operands,
                                  int *exit_pc, int *exit_op),
                      int (*monitor)(void *frame, int target_pc,
                                     int operand_index, int op,
-                                    int *exit_pc, int *exit_op));
+                                    int *exit_pc, int *exit_op),
+                     int (*field_read)(void *frame, int target_pc,
+                                       int next_pc, int cp_index,
+                                       int operand_index,
+                                       int *exit_pc, int *exit_op));
 
 struct Program
 {
