@@ -23,6 +23,9 @@ public interface ThreadMXBean
     ThreadInfo[] getThreadInfo(long[] ids, boolean lockedMonitors,
                                boolean lockedSynchronizers);
 
+    ThreadInfo[] dumpAllThreads(boolean lockedMonitors,
+                                boolean lockedSynchronizers);
+
     long[] findDeadlockedThreads();
 
     boolean isThreadContentionMonitoringSupported();

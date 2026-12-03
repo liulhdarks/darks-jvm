@@ -128,22 +128,44 @@ enum CoroutineWaitKind
 	CO_WAIT_TIMED          // sleep / timed join / timed wait
 };
 
+// One Java frame in a diagnostic snapshot.  Only coroutines that are not
+// currently executing contribute frames: a running interpreter frame is still
+// mutating and is reported without a stack.
+struct DiagFrame
+{
+	DiagFrame() : line_number(-1) {}
+
+	std::string declaring_class;
+	std::string method_name;
+	std::string file_name;
+	int line_number;                // -1 unknown, -2 native (JDK conventions)
+};
+
 // One row of the diagnostic thread snapshot.  This is the interface the
-// deadlock watchdog uses and that a future ThreadMXBean binding can expose.
+// deadlock watchdog uses and that ThreadMXBean exposes to Java.
 struct DiagThread
 {
-	DiagThread() : id(0), kind(0), state(0), wait_kind(CO_WAIT_NONE), wait_target(0) {}
+	DiagThread()
+		: id(0), java_id(0), kind(0), state(0), wait_kind(CO_WAIT_NONE),
+		  wait_target(0), wait_target_java_id(0), daemon(false), in_native(false)
+	{
+	}
 
-	uint64_t id;
+	uint64_t id;                    // coroutine id
+	uint64_t java_id;               // Thread.getId() (0 for the implicit main thread)
 	std::string name;
 	int kind;                       // CoroutineKind
 	int state;                      // CoroutineState
 	int wait_kind;                  // CoroutineWaitKind
 	uint64_t wait_target;           // coroutine id of the blocker (0 if none)
+	uint64_t wait_target_java_id;   // Thread.getId() of the blocker (0 if none)
 	std::string wait_target_name;
 	std::string monitor;            // monitor / channel being waited for
 	std::vector<std::string> held_monitors;
 	std::string location;           // innermost Java frame
+	std::vector<DiagFrame> frames;  // innermost first; empty for running threads
+	bool daemon;
+	bool in_native;
 };
 
 class Scheduler
@@ -278,8 +300,9 @@ public:
 
 	// Diagnostic request: returns a snapshot of every live coroutine.  Safe
 	// to call from any coroutine; running coroutines are reported without a
-	// stack location because their frames may still be mutating.
-	void SnapshotThreads(std::vector<DiagThread> &out);
+	// stack location because their frames may still be mutating.  When
+	// with_frames is set, parked coroutines also contribute their Java frames.
+	void SnapshotThreads(std::vector<DiagThread> &out, bool with_frames = false);
 
 	// Diagnostic request: SIGQUIT handler.  Only sets a flag (the handler
 	// itself must be async-signal-safe); the scheduler dumps full Java stacks
@@ -294,6 +317,17 @@ public:
 	// a deadlock was found; 'cycle' receives the involved coroutines (empty
 	// for an all-blocked deadlock) and 'report' the formatted text.
 	bool DetectDeadlock(std::vector<DiagThread> &cycle, std::string &report);
+
+	// Counters behind ThreadMXBean.  Peak and total started include the main
+	// thread; both are maintained under the scheduler lock.
+	int LiveThreadCount();
+	int PeakThreadCount();
+	long long TotalStartedThreadCount();
+
+	// Java Thread.State code (0 NEW, 1 RUNNABLE, 2 BLOCKED, 3 WAITING,
+	// 4 TIMED_WAITING, 5 TERMINATED) of the coroutine backing thread_obj.
+	// Falls back to RUNNABLE when the object is not a live coroutine.
+	int JavaThreadState(LPOBJECT_REF thread_obj);
 
 private:
 	Scheduler();

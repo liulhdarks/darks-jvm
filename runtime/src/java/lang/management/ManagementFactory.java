@@ -121,27 +121,42 @@ public final class ManagementFactory
     {
         public int getThreadCount()
         {
-            return 1;
+            return ThreadDiagnostics.liveThreadCount();
         }
 
         public int getDaemonThreadCount()
         {
-            return 0;
+            ThreadInfo[] all = ThreadDiagnostics.snapshot(0);
+            int daemons = 0;
+            for (int i = 0; i < all.length; i++)
+            {
+                if (all[i].isDaemon())
+                {
+                    daemons++;
+                }
+            }
+            return daemons;
         }
 
         public int getPeakThreadCount()
         {
-            return 1;
+            return ThreadDiagnostics.peakThreadCount();
         }
 
         public long getTotalStartedThreadCount()
         {
-            return 1L;
+            return ThreadDiagnostics.startedThreadCount();
         }
 
         public long[] getAllThreadIds()
         {
-            return new long[] { Thread.currentThread().getId() };
+            ThreadInfo[] all = ThreadDiagnostics.snapshot(0);
+            long[] ids = new long[all.length];
+            for (int i = 0; i < all.length; i++)
+            {
+                ids[i] = all[i].getThreadId();
+            }
+            return ids;
         }
 
         public ThreadInfo getThreadInfo(long id)
@@ -151,47 +166,64 @@ public final class ManagementFactory
 
         public ThreadInfo getThreadInfo(long id, int maxDepth)
         {
-            if (id != Thread.currentThread().getId())
+            ThreadInfo[] all = ThreadDiagnostics.snapshot(maxDepth);
+            for (int i = 0; i < all.length; i++)
             {
-                return null;
+                if (all[i].getThreadId() == id)
+                {
+                    return all[i];
+                }
             }
-            return new ThreadInfo(id, Thread.currentThread().getName(),
-                                  Thread.currentThread().getState());
+            return null;
         }
 
-        private ThreadInfo[] threadInfos(long[] ids)
+        private ThreadInfo[] threadInfos(long[] ids, int maxDepth)
         {
             if (ids == null)
             {
                 return null;
             }
+            ThreadInfo[] all = ThreadDiagnostics.snapshot(maxDepth);
             ThreadInfo[] result = new ThreadInfo[ids.length];
             for (int i = 0; i < ids.length; i++)
             {
-                result[i] = getThreadInfo(ids[i]);
+                for (int k = 0; k < all.length; k++)
+                {
+                    if (all[k].getThreadId() == ids[i])
+                    {
+                        result[i] = all[k];
+                        break;
+                    }
+                }
             }
             return result;
         }
 
         public ThreadInfo[] getThreadInfo(long[] ids)
         {
-            return threadInfos(ids);
+            return threadInfos(ids, 0);
         }
 
         public ThreadInfo[] getThreadInfo(long[] ids, int maxDepth)
         {
-            return threadInfos(ids);
+            return threadInfos(ids, maxDepth);
         }
 
         public ThreadInfo[] getThreadInfo(long[] ids, boolean lockedMonitors,
                                           boolean lockedSynchronizers)
         {
-            return threadInfos(ids);
+            return threadInfos(ids, Integer.MAX_VALUE);
+        }
+
+        public ThreadInfo[] dumpAllThreads(boolean lockedMonitors,
+                                           boolean lockedSynchronizers)
+        {
+            return ThreadDiagnostics.snapshot(Integer.MAX_VALUE);
         }
 
         public long[] findDeadlockedThreads()
         {
-            return null;
+            return ThreadDiagnostics.deadlockedThreads();
         }
 
         public boolean isThreadContentionMonitoringSupported()
@@ -363,6 +395,14 @@ public final class ManagementFactory
     public static ThreadMXBean getThreadMXBean()
     {
         return THREADS;
+    }
+
+    // Requests the same thread dump that SIGQUIT/SIGUSR1 writes to stderr.
+    // The scheduler formats it from its next idle point, where the coroutine
+    // frames it reads are quiescent.
+    public static void dumpThreads()
+    {
+        ThreadDiagnostics.requestThreadDump();
     }
 
     public static OperatingSystemMXBean getOperatingSystemMXBean()

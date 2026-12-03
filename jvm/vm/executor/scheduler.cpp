@@ -283,6 +283,41 @@ bool GetIntField(LPOBJECT_REF ref, const char *name, int &out)
 	return true;
 }
 
+// Field readers for callers that already hold VMLock (diagnostic snapshots).
+// Taking VMLock here as well would invert the scheduler-lock -> VMLock order
+// used while building the snapshot.
+bool ReadLongFieldLocked(LPOBJECT_REF ref, const char *name, long long &out)
+{
+	lpObject obj = NULL;
+	if (!ref || !VMContext::object_heap || !VMContext::object_heap->GetObject(ref, obj) || !obj)
+	{
+		return false;
+	}
+	lpFieldValue fv = FindInstanceField(obj, name);
+	if (!fv)
+	{
+		return false;
+	}
+	out = fv->field_value.lValue;
+	return true;
+}
+
+bool ReadBoolFieldLocked(LPOBJECT_REF ref, const char *name, bool &out)
+{
+	lpObject obj = NULL;
+	if (!ref || !VMContext::object_heap || !VMContext::object_heap->GetObject(ref, obj) || !obj)
+	{
+		return false;
+	}
+	lpFieldValue fv = FindInstanceField(obj, name);
+	if (!fv)
+	{
+		return false;
+	}
+	out = fv->field_value.iValue != 0;
+	return true;
+}
+
 bool SetInstanceField(LPOBJECT_REF ref, const char *name, const Variant &value)
 {
 	VMLock lk;
@@ -338,22 +373,28 @@ const char *DiagStateName(int state)
 struct DiagNode
 {
 	DiagNode()
-		: co(NULL), id(0), state(0), wait_kind(CO_WAIT_NONE), target(NULL),
-		  target_id(0), timed(false), channel(0), channel_kind(-1)
+		: co(NULL), id(0), java_id(0), state(0), wait_kind(CO_WAIT_NONE),
+		  target(NULL), target_id(0), target_java_id(0), daemon(false),
+		  in_native(false), timed(false), channel(0), channel_kind(-1)
 	{
 	}
 
 	lpCoroutine co;
 	uint64_t id;
+	uint64_t java_id;
 	std::string name;
 	int state;
 	int wait_kind;
 	lpCoroutine target;            // coroutine that has to act for progress
 	uint64_t target_id;
+	uint64_t target_java_id;
 	std::string target_name;
 	std::string monitor;           // monitor / channel being waited for
 	std::vector<std::string> held;
 	std::string location;
+	std::vector<DiagFrame> frames;
+	bool daemon;
+	bool in_native;
 	bool timed;
 	OBJECT_REF channel;            // channel object index (channel waits)
 	int channel_kind;
@@ -565,6 +606,10 @@ struct Scheduler::Impl
 	// the diagnostics to enumerate threads without walking the heap.
 	std::vector<lpCoroutine> live;
 
+	// ThreadMXBean counters: main plus every coroutine ever started.
+	long long total_started;
+	size_t peak_live;
+
 	// Deadlock / starvation watchdog state.
 	bool diag_any;
 	bool diag_deadlock;
@@ -599,6 +644,8 @@ struct Scheduler::Impl
 		deterministic = false;
 		ready_seq = 1;
 		next_object_id = 1;
+		total_started = 0;
+		peak_live = 0;
 		diag_any = false;
 		diag_deadlock = false;
 		diag_starvation = false;
@@ -753,6 +800,11 @@ void Scheduler::AttachMain(ThreadStack *ts)
 		impl->free_workers++;
 		impl->main_co = co;
 		impl->live.push_back(co);
+		impl->total_started++;
+		if (impl->live.size() > impl->peak_live)
+		{
+			impl->peak_live = impl->live.size();
+		}
 	}
 	t_worker = w;
 	t_co = co;
@@ -2516,6 +2568,11 @@ bool Scheduler::StartThreadInternal(LPOBJECT_REF thread_obj, int kind,
 		{
 			impl->by_thread[thread_obj] = co;
 			impl->live.push_back(co);
+			impl->total_started++;
+			if (impl->live.size() > impl->peak_live)
+			{
+				impl->peak_live = impl->live.size();
+			}
 		}
 	}
 	if (rejected)
@@ -3306,13 +3363,27 @@ void Scheduler::RunNonDaemonThreads()
 // ---------------------------------------------------------------------------
 namespace {
 
+// Thread.getId() of a coroutine's Java Thread object (0 for the implicit main
+// thread, or before Thread.currentThread() has materialised it).  Caller holds
+// VMLock.
+uint64_t DiagJavaId(lpCoroutine co)
+{
+	long long tid = 0;
+	if (!co || !ReadLongFieldLocked(co->thread_ref, "tid", tid))
+	{
+		return 0;
+	}
+	return static_cast<uint64_t>(tid);
+}
+
 // Builds one DiagNode per live coroutine.  Requires VMLock (heap reads) and
 // the scheduler lock (state is consistent and a READY coroutine cannot be
 // claimed while we look at its frames).
 void BuildDiagNodes(const std::vector<lpCoroutine> &live,
                     const std::map<LPOBJECT_REF, Monitor *> &monitors,
                     const std::map<lpClass, Monitor *> &class_monitors,
-                    std::vector<DiagNode> &nodes)
+                    std::vector<DiagNode> &nodes,
+                    bool with_frames = false)
 {
 	nodes.clear();
 	std::map<OBJECT_REF, std::vector<ChannelWaiterInfo> > channel_waiters;
@@ -3328,8 +3399,11 @@ void BuildDiagNodes(const std::vector<lpCoroutine> &live,
 		DiagNode node;
 		node.co = co;
 		node.id = co->id;
+		node.java_id = DiagJavaId(co);
 		node.state = co->state;
+		node.in_native = co->in_native;
 		node.name = DiagThreadName(co->thread_ref);
+		ReadBoolFieldLocked(co->thread_ref, "daemon", node.daemon);
 		if (co->state != CO_RUNNING && co->ts)
 		{
 			co->ts->DescribeTopFrame(node.location);
@@ -3341,6 +3415,29 @@ void BuildDiagNodes(const std::vector<lpCoroutine> &live,
 				if (node.held.empty() || node.held.back() != text)
 				{
 					node.held.push_back(text);
+				}
+			}
+			if (with_frames)
+			{
+				// Bounded so a deep recursion cannot make a diagnostic request
+				// unbounded; 64 frames is the JDK's default dump depth.
+				std::vector<ThreadStack::FrameInfo> frames;
+				co->ts->DescribeJavaFrames(frames);
+				for (size_t f = 0; f < frames.size() && f < 64; f++)
+				{
+					DiagFrame frame;
+					frame.declaring_class = frames[f].declaring_class;
+					for (size_t c = 0; c < frame.declaring_class.size(); c++)
+					{
+						if (frame.declaring_class[c] == '/')
+						{
+							frame.declaring_class[c] = '.';
+						}
+					}
+					frame.method_name = frames[f].method_name;
+					frame.file_name = frames[f].file_name;
+					frame.line_number = frames[f].line_number;
+					node.frames.push_back(frame);
 				}
 			}
 		}
@@ -3374,6 +3471,7 @@ void BuildDiagNodes(const std::vector<lpCoroutine> &live,
 			{
 				node.target = mon->owner;
 				node.target_id = mon->owner->id;
+				node.target_java_id = DiagJavaId(mon->owner);
 			}
 			break;
 		}
@@ -3390,6 +3488,7 @@ void BuildDiagNodes(const std::vector<lpCoroutine> &live,
 				{
 					node.target = co->join_target;
 					node.target_id = co->join_target->id;
+					node.target_java_id = DiagJavaId(co->join_target);
 				}
 			}
 			break;
@@ -3644,16 +3743,30 @@ DiagThread ToDiagThread(const DiagNode &node)
 {
 	DiagThread thread;
 	thread.id = node.id;
+	thread.java_id = node.java_id;
 	thread.name = node.name;
 	thread.kind = node.co ? node.co->kind : 0;
 	thread.state = node.state;
 	thread.wait_kind = node.wait_kind;
 	thread.wait_target = node.target_id;
+	thread.wait_target_java_id = node.target_java_id;
 	thread.wait_target_name = node.target_name;
 	thread.monitor = node.monitor;
 	thread.held_monitors = node.held;
 	thread.location = node.location;
+	thread.frames = node.frames;
+	thread.daemon = node.daemon;
+	thread.in_native = node.in_native;
 	return thread;
+}
+
+bool DiagThreadLess(const DiagThread &a, const DiagThread &b)
+{
+	if (a.java_id != b.java_id)
+	{
+		return a.java_id < b.java_id;
+	}
+	return a.id < b.id;
 }
 
 } // namespace
@@ -3816,7 +3929,7 @@ void Scheduler::DumpThreads()
 	fflush(stderr);
 }
 
-void Scheduler::SnapshotThreads(std::vector<DiagThread> &out)
+void Scheduler::SnapshotThreads(std::vector<DiagThread> &out, bool with_frames)
 {
 	out.clear();
 	if (!impl)
@@ -3826,11 +3939,14 @@ void Scheduler::SnapshotThreads(std::vector<DiagThread> &out)
 	VMLock vmlk;
 	std::lock_guard<std::recursive_mutex> lk(impl->m);
 	std::vector<DiagNode> nodes;
-	BuildDiagNodes(impl->live, impl->monitors, impl->class_monitors, nodes);
+	BuildDiagNodes(impl->live, impl->monitors, impl->class_monitors, nodes, with_frames);
 	for (size_t i = 0; i < nodes.size(); i++)
 	{
 		out.push_back(ToDiagThread(nodes[i]));
 	}
+	// Stable order for Java: main first, then by Thread.getId() (0 is the
+	// implicit main thread), then by coroutine id for id collisions.
+	std::stable_sort(out.begin(), out.end(), DiagThreadLess);
 }
 
 bool Scheduler::DetectDeadlock(std::vector<DiagThread> &cycle, std::string &report)
@@ -3880,6 +3996,73 @@ bool Scheduler::DetectDeadlock(std::vector<DiagThread> &cycle, std::string &repo
 		}
 	}
 	return true;
+}
+
+int Scheduler::LiveThreadCount()
+{
+	if (!impl)
+	{
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	return static_cast<int>(impl->live.size());
+}
+
+int Scheduler::PeakThreadCount()
+{
+	if (!impl)
+	{
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	return static_cast<int>(impl->peak_live);
+}
+
+long long Scheduler::TotalStartedThreadCount()
+{
+	if (!impl)
+	{
+		return 0;
+	}
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	return impl->total_started;
+}
+
+int Scheduler::JavaThreadState(LPOBJECT_REF thread_obj)
+{
+	if (!impl || !thread_obj)
+	{
+		return 1;
+	}
+	VMLock vmlk;
+	std::lock_guard<std::recursive_mutex> lk(impl->m);
+	lpCoroutine co = NULL;
+	std::map<LPOBJECT_REF, lpCoroutine>::iterator it = impl->by_thread.find(thread_obj);
+	if (it != impl->by_thread.end())
+	{
+		co = it->second;
+	}
+	else if (impl->main_co && impl->main_co->thread_ref == thread_obj)
+	{
+		co = impl->main_co;
+	}
+	if (!co)
+	{
+		return 1;
+	}
+	switch (co->state)
+	{
+	case CO_NEW: return 0;
+	case CO_READY: return 1;
+	case CO_RUNNING: return 1;
+	case CO_SLEEPING: return 4;
+	case CO_MONITOR: return 2;
+	case CO_CLASSINIT: return 2;
+	case CO_WAITING: return co->deadline_ns != 0 ? 4 : 3;
+	case CO_JOINING: return co->deadline_ns != 0 ? 4 : 3;
+	case CO_TERMINATED: return 5;
+	default: return 1;
+	}
 }
 
 void Scheduler::ReportDeadlockAndExit(const std::string &report, bool logging_only)

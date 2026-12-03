@@ -243,6 +243,7 @@ set(DARKS_JVM_NATIVE_SOURCES
     native/java/lang/reflect_md.cpp
     native/java/lang/system_md.cpp
     native/java/lang/thread_md.cpp
+    native/java/lang/management_md.cpp
     native/java/lang/string_md.cpp
     native/java/io/file_md.cpp
     native/java/io/printstream.cpp

@@ -299,6 +299,12 @@ JNIEXPORT jobject JNICALL Java_java_lang_Thread_currentThread0(JNIEnv *env, jcla
 	return result;
 }
 
+JNIEXPORT jint JNICALL Java_java_lang_Thread_state0(JNIEnv *env, jobject thiz)
+{
+	(void)env;
+	return static_cast<jint>(Scheduler::Instance().JavaThreadState(JniRef(thiz)));
+}
+
 // ---- Object monitor fallbacks --------------------------------------------
 JNIEXPORT void JNICALL Java_java_lang_Object_wait(JNIEnv *env, jobject thiz)
 {

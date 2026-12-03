@@ -121,6 +121,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/GcThreads.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MainMonitorHandoff.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/TimedWait.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ThreadDiagTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MonitorDeadlock.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/JoinCycle.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ChannelCycle.java"
@@ -1529,6 +1530,20 @@ if(JAVAC)
     add_thread_test(JoinTimeoutTest "join-timeout ok")
     add_thread_test(MainMonitorHandoff "main-monitor-handoff ok")
     add_thread_test(TimedWait "timed-wait ok")
+
+    # ThreadMXBean now reports the real coroutine list, real Java states, the
+    # wait-for-graph deadlock cycle and stack traces, and ManagementFactory
+    # can request the SIGQUIT-style dump.  The dump text is checked too.
+    foreach(mp 1 4)
+        add_test(NAME thread_ThreadDiag_mp${mp}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPROG=${CMAKE_COMMAND}"
+                "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};ThreadDiagTest"
+                -DEXPECT_RC=0 -DTIMEOUT=180
+                "-DEXPECT_TEXT=thread-diag ok"
+                "-DEXPECT_TEXT2=darks-jvm: thread dump"
+                -P "${CHECK}")
+    endforeach()
 
     # ------------------------------------------------------------------
     # Deadlock / starvation diagnostics (B4).  The watchdog exits with

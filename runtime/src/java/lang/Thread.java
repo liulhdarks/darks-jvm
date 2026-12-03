@@ -316,8 +316,6 @@ public class Thread implements Runnable
 
     public State getState()
     {
-        // The scheduler tracks liveness only; a live coroutine may be runnable,
-        // waiting or blocked, so report the conservative RUNNABLE state.
         if (!started)
         {
             return State.NEW;
@@ -326,8 +324,25 @@ public class Thread implements Runnable
         {
             return State.TERMINATED;
         }
-        return State.RUNNABLE;
+        switch (state0())
+        {
+        case 2:
+            return State.BLOCKED;
+        case 3:
+            return State.WAITING;
+        case 4:
+            return State.TIMED_WAITING;
+        case 5:
+            return State.TERMINATED;
+        default:
+            return State.RUNNABLE;
+        }
     }
+
+    // Scheduler state of this thread's coroutine, encoded as the
+    // Thread.State ordinal (NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING,
+    // TERMINATED).  Only meaningful while the thread is alive.
+    private native int state0();
 
     public final boolean isDaemon()
     {
