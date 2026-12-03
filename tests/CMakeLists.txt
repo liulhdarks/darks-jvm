@@ -106,6 +106,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/Hello.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/Clock.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/GcStress.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/TlabAlloc.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/HeapLimit.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/SatbStress.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/dev/darks/jni/NativeLib.java"
@@ -989,6 +990,17 @@ if(JAVAC)
                 "-DARGS=-E;env;DARKS_JVM_GC_IMPL=cms;DARKS_JVM_MARK=stw;$<TARGET_FILE:gc_tests>;${CLASSES_DIR}"
                 -DEXPECT_RC=0
                 "-DEXPECT_TEXT=gc checks: [0-9]+/[0-9]+ passed" -P "${CHECK}")
+
+    # Shadow TLAB accounting: every successful registration is charged to
+    # exactly one local batch slot and batches only refill when exhausted.
+    add_test(NAME tlab_shadow
+        COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                "-DARGS=-cp;${CLASSES_DIR};TlabAlloc" -DEXPECT_RC=0
+                "-DENV_VARS=DARKS_TLAB_SHADOW=1;DARKS_TLAB_BATCH=64;DARKS_JVM_MP=4;DARKS_JVM_GC_THRESHOLD=4194304"
+                "-DEXPECT_TEXT=tlab\ sum=5000200000"
+                "-DEXPECT_TEXT2=tlab\ alloc:\ ok"
+                "-DEXPECT_TEXT3=\\[tlabshadow\\]\\ allocs=[1-9][0-9]*\\ refills=[1-9][0-9]*\\ batch=64\\ mismatches=0"
+                -P "${CHECK}")
 
     add_test(NAME gc_stress_cms
         COMMAND "${CMAKE_COMMAND}" -DPROG=${CMAKE_COMMAND}

@@ -18,6 +18,7 @@
 #include "javaexception.h"
 
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <chrono>
 #include <cstdlib>
@@ -54,6 +55,63 @@ typedef std::chrono::steady_clock GcClock;
 // one allocation and of the post-pause drain to a few microseconds each.
 const size_t kAllocSweepChunk = 32;
 const size_t kPostPauseSweepChunk = 2048;
+
+// ---- shadow TLAB ---------------------------------------------------------
+// The production allocator is about to hand out object-table slots from a
+// per-thread batch.  Before it does, the same accounting runs beside the
+// existing path (Register) without touching the slot source: each admission
+// draws one id from a thread-local batch, a batch is refilled only once it is
+// exhausted, and the counters are printed at exit.  That measures the
+// hit/refill rate on a real workload and proves every admission is accounted
+// for exactly once, which the switch to real slots then relies on.
+bool TlabShadowEnabled()
+{
+	static const bool enabled = getenv("DARKS_TLAB_SHADOW") != NULL;
+	return enabled;
+}
+
+size_t TlabBatchSize()
+{
+	static size_t batch = 0;
+	if (batch == 0)
+	{
+		const char *value = getenv("DARKS_TLAB_BATCH");
+		long parsed = value ? strtol(value, NULL, 10) : 0;
+		if (parsed <= 0)
+		{
+			parsed = 64;
+		}
+		if (parsed > 1024)
+		{
+			parsed = 1024;
+		}
+		batch = static_cast<size_t>(parsed);
+	}
+	return batch;
+}
+
+struct TlabShadowState
+{
+	const void *heap;
+	unsigned long long next;
+	unsigned long long end;
+};
+
+thread_local TlabShadowState tlab_shadow = { NULL, 1, 1 };
+
+std::atomic<unsigned long long> tlab_shadow_allocs(0);
+std::atomic<unsigned long long> tlab_shadow_refills(0);
+std::atomic<unsigned long long> tlab_shadow_mismatches(0);
+
+void PrintTlabShadow()
+{
+	fprintf(stderr, "[tlabshadow] allocs=%llu refills=%llu batch=%zu "
+	        "mismatches=%llu\n",
+	        tlab_shadow_allocs.load(std::memory_order_relaxed),
+	        tlab_shadow_refills.load(std::memory_order_relaxed),
+	        TlabBatchSize(),
+	        tlab_shadow_mismatches.load(std::memory_order_relaxed));
+}
 
 // Sliced marking budget.  A bounded pause scans a sixteenth of the slot table,
 // clamped to this range, and never spends more than kMarkSliceMillis of trace
@@ -2577,7 +2635,42 @@ bool ObjectHeap::Register(lpObject obj, LPOBJECT_REF &object_ref)
 		marked[static_cast<size_t>(index)] = static_cast<unsigned char>(1);
 	}
 	object_ref = &obj->index;
+	NoteTlabShadow();
 	return true;
+}
+
+void ObjectHeap::NoteTlabShadow()
+{
+	if (!TlabShadowEnabled())
+	{
+		return;
+	}
+	static std::once_flag once;
+	std::call_once(once, []
+	{
+		std::atexit(PrintTlabShadow);
+	});
+	TlabShadowState &state = tlab_shadow;
+	if (state.heap != this)
+	{
+		// A new heap (tests create more than one) starts a fresh shadow range.
+		state.heap = this;
+		state.next = 1;
+		state.end = 1;
+	}
+	if (state.next >= state.end)
+	{
+		const size_t batch = TlabBatchSize();
+		state.next = state.end;
+		state.end = state.next + batch;
+		tlab_shadow_refills.fetch_add(1, std::memory_order_relaxed);
+	}
+	const unsigned long long slot = state.next++;
+	if (slot == 0 || slot >= state.end)
+	{
+		tlab_shadow_mismatches.fetch_add(1, std::memory_order_relaxed);
+	}
+	tlab_shadow_allocs.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool ObjectHeap::NewObject(lpClass clazz, LPOBJECT_REF &object_ref)

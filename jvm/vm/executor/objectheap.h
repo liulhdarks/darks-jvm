@@ -743,6 +743,12 @@ private:
 
 	bool Register(lpObject obj, LPOBJECT_REF &object_ref);
 
+	// Shadow TLAB counter: every successful registration is charged to a
+	// per-thread batch so the hit/refill rate of thread-local slot batches can
+	// be measured on a real workload before the allocator switches to them.
+	// It never allocates or publishes a slot; DARKS_TLAB_SHADOW=1 enables it.
+	void NoteTlabShadow();
+
 	// Destroys up to max_objects of the dead objects recorded by the last
 	// collection.  The caller holds VMLock.
 	void SweepPending(size_t max_objects);
