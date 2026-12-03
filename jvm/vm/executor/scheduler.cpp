@@ -30,6 +30,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 struct Monitor
 {
 	Monitor()
@@ -179,10 +183,42 @@ std::atomic<bool> g_stw_requested(false);
 // scheduler loop picks it up.
 static std::atomic<bool> g_thread_dump_request(false);
 
+// Number of CPUs this process may actually run on.  sched_getaffinity honors
+// cpusets and container affinity masks, which hardware_concurrency does not.
+int AvailableProcessors()
+{
+#if defined(__linux__)
+	cpu_set_t set;
+	if (sched_getaffinity(0, sizeof(set), &set) == 0)
+	{
+		int count = CPU_COUNT(&set);
+		if (count > 0)
+		{
+			return count;
+		}
+	}
+#endif
+	unsigned int hw = std::thread::hardware_concurrency();
+	return hw > 0 ? static_cast<int>(hw) : 1;
+}
+
 int EnvParallelism()
 {
 	const char *value = getenv("DARKS_JVM_MP");
 	if (!value || !*value)
+	{
+		// Default: one carrier per usable CPU.  The cap keeps a very large
+		// host from starting more dispatch threads than the VM can use;
+		// DARKS_JVM_MP still selects any explicit value, and MP=1 (or
+		// "single") forces the old deterministic single-thread behaviour.
+		int cpus = AvailableProcessors();
+		if (cpus > 16)
+		{
+			cpus = 16;
+		}
+		return cpus < 1 ? 1 : cpus;
+	}
+	if (strcmp(value, "single") == 0)
 	{
 		return 1;
 	}
@@ -816,14 +852,38 @@ void Scheduler::AttachMain(ThreadStack *ts)
 	}
 
 	// Start the remaining OS threads lazily; worker 0 is the invoking thread.
-	for (int i = 1; i < mp; i++)
+	// A host that refuses new threads (RLIMIT_NPROC, cgroup pid limit) must
+	// not turn a multi-core default into a startup failure: keep the carriers
+	// that did start and continue on them.
+	int started = 1;
+	int configured = mp.load();
+	for (int i = 1; i < configured; i++)
 	{
 		{
 			std::lock_guard<std::recursive_mutex> lk(impl->m);
 			impl->spawned++;
 		}
-		std::thread th(&Scheduler::WorkerMain, this, i);
-		th.detach();
+		try
+		{
+			std::thread th(&Scheduler::WorkerMain, this, i);
+			th.detach();
+		}
+		catch (const std::system_error &e)
+		{
+			{
+				std::lock_guard<std::recursive_mutex> lk(impl->m);
+				impl->spawned--;
+			}
+			fprintf(stderr,
+			        "darks-jvm: scheduler worker %d could not start (%s); "
+			        "continuing with %d carrier(s)\n", i, e.what(), started);
+			break;
+		}
+		started++;
+	}
+	if (started < configured)
+	{
+		mp.store(started);
 	}
 }
 

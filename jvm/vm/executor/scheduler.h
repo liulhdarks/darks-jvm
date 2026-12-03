@@ -10,9 +10,9 @@
 // ucontext/fiber switching is needed, and the same code compiles on Linux,
 // macOS and Windows.
 //
-// DARKS_JVM_MP=N selects the number of OS threads.  The default is 1, which
-// runs every coroutine on the launching thread (deterministic, old behaviour).
-// N>1 starts N-1 worker threads and the launching thread also participates.
+// DARKS_JVM_MP=N selects the number of OS threads.  Without the variable the
+// VM starts one carrier per CPU it may run on (capped at 16); DARKS_JVM_MP=1
+// (or "single") forces the single-thread behaviour.
 
 #include "vm/types.h"
 #include "exec_common.h"
@@ -407,5 +407,7 @@ private:
 
 	struct Impl;
 	Impl *impl;
-	int mp;
+	// Configured carrier count.  Written once at startup (or lowered if the
+	// OS refuses a worker thread) and read by the dispatch loops.
+	std::atomic<int> mp;
 };

@@ -122,6 +122,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/GcThreads.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MainMonitorHandoff.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/TimedWait.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MtLongRun.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ThreadDiagTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/CompletableFutureAsyncTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/ForkJoinFlowTest.java"
@@ -1541,6 +1542,23 @@ if(JAVAC)
     add_thread_test(JoinTimeoutTest "join-timeout ok")
     add_thread_test(MainMonitorHandoff "main-monitor-handoff ok")
     add_thread_test(TimedWait "timed-wait ok")
+
+    # Long-run default-carrier test: no DARKS_JVM_MP, so this uses the
+    # auto-detected multi-core default.  The MP=1 variant keeps the explicit
+    # single-thread fallback covered.
+    add_test(NAME thread_MtLongRun_default
+        COMMAND "${CMAKE_COMMAND}"
+            "-DPROG=${CMAKE_COMMAND}"
+            "-DARGS=-E;env;${JVM};-cp;${CLASSES_DIR};MtLongRun"
+            -DEXPECT_RC=0 -DTIMEOUT=180
+            "-DEXPECT_TEXT=mt-long-run ok" -P "${CHECK}")
+
+    add_test(NAME thread_MtLongRun_single
+        COMMAND "${CMAKE_COMMAND}"
+            "-DPROG=${CMAKE_COMMAND}"
+            "-DARGS=-E;env;DARKS_JVM_MP=1;${JVM};-cp;${CLASSES_DIR};MtLongRun"
+            -DEXPECT_RC=0 -DTIMEOUT=180
+            "-DEXPECT_TEXT=mt-long-run ok" -P "${CHECK}")
 
     # ThreadMXBean now reports the real coroutine list, real Java states, the
     # wait-for-graph deadlock cycle and stack traces, and ManagementFactory
