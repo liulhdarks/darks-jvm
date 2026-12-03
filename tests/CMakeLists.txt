@@ -41,6 +41,7 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/lang/*.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/io/*.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/net/*.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/net/http/*.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/sql/*.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/util/*.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/../runtime/src/java/util/function/*.java"
@@ -124,6 +125,8 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ThreadDiagTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/CompletableFutureAsyncTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/ForkJoinFlowTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/invoke/MethodHandlesVarHandleTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/HttpClientTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MonitorDeadlock.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/JoinCycle.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ChannelCycle.java"
@@ -1566,6 +1569,35 @@ if(JAVAC)
                 "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};ForkJoinFlowTest"
                 -DEXPECT_RC=0 -DTIMEOUT=180
                 "-DEXPECT_TEXT=forkjoin flow: ok checks=.* failures=0"
+                -P "${CHECK}")
+    endforeach()
+
+    # ------------------------------------------------------------------
+    # MethodHandles / VarHandle.  invokeExact/invoke and the VarHandle
+    # access modes are signature-polymorphic call sites; the interpreter
+    # must box the call-site arguments and unbox the result.
+    # ------------------------------------------------------------------
+    foreach(mp 1 4)
+        add_test(NAME invoke_MethodHandlesVarHandle_mp${mp}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPROG=${CMAKE_COMMAND}"
+                "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};MethodHandlesVarHandleTest"
+                -DEXPECT_RC=0 -DTIMEOUT=180
+                "-DEXPECT_TEXT=methodhandles varhandle: ok checks=.* failures=0"
+                -P "${CHECK}")
+    endforeach()
+
+    # ------------------------------------------------------------------
+    # Plaintext HTTP/1.1 java.net.http client against a loopback server:
+    # GET/POST, Content-Length and chunked bodies, headers and sendAsync.
+    # ------------------------------------------------------------------
+    foreach(mp 1 4)
+        add_test(NAME net_HttpClient_mp${mp}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPROG=${CMAKE_COMMAND}"
+                "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};HttpClientTest"
+                -DEXPECT_RC=0 -DTIMEOUT=180
+                "-DEXPECT_TEXT=http-client: ok checks=.* failures=0"
                 -P "${CHECK}")
     endforeach()
 

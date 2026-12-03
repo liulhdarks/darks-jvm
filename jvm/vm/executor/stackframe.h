@@ -165,6 +165,13 @@ private:
 	bool ExecuteSpecial(int index);
 	bool ExecuteStatic(int index);
 	bool ExecuteVirtual(int index, int type);
+	// Signature-polymorphic MethodHandle.invoke*/VarHandle access call sites.
+	// The interpreter boxes the call-site arguments and calls a Java bridge
+	// (invokePolymorphic/accessPolymorphic) instead of linking a fixed method.
+	bool IsPolymorphicCallSite(MethodRefConstant *method_ref);
+	bool ExecutePolymorphic(MethodRefConstant *method_ref);
+	bool BoxPolymorphicValue(DATA_TYPE type, Slot low, Slot high,
+	                         LPOBJECT_REF &boxed);
 	bool ExecuteInvokeDynamic(U2 index);
 	bool CloneArrayReceiver();
 	bool InvokeLambda(int lambda_id, lpMethod call_method,

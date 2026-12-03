@@ -49,6 +49,9 @@ static inline DATA_TYPE SlotType(const TypeDesc &type)
 	return type.check_array ? DT_ARRAY : type.data_type;
 }
 
+// Defined below; used by the signature-polymorphic dispatch helper.
+bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide);
+
 // Stack-level DATA_TYPE of the field a constant-pool entry names, or 0 when
 // the entry carries no descriptor.  The descriptor belongs to the class file
 // and classes are never unloaded, so the entry is a stable key; two threads
@@ -4175,6 +4178,285 @@ bool StackFrame::CloneArrayReceiver()
 	return true;
 }
 
+namespace {
+
+bool IsVarHandleAccessMode(const char *name)
+{
+	static const char *const kModes[] = {
+		"get", "set", "getVolatile", "setVolatile", "getOpaque", "setOpaque",
+		"getAcquire", "setRelease", "compareAndSet", "weakCompareAndSet",
+		"weakCompareAndSetPlain", "weakCompareAndSetAcquire",
+		"weakCompareAndSetRelease", "compareAndExchange",
+		"compareAndExchangeAcquire", "compareAndExchangeRelease",
+		"getAndSet", "getAndSetAcquire", "getAndSetRelease",
+		"getAndAdd", "getAndAddAcquire", "getAndAddRelease",
+		"getAndBitwiseOr", "getAndBitwiseOrAcquire", "getAndBitwiseOrRelease",
+		"getAndBitwiseAnd", "getAndBitwiseAndAcquire", "getAndBitwiseAndRelease",
+		"getAndBitwiseXor", "getAndBitwiseXorAcquire", "getAndBitwiseXorRelease",
+		NULL
+	};
+	for (int i = 0; kModes[i]; i++)
+	{
+		if (strcmp(kModes[i], name) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+bool StackFrame::IsPolymorphicCallSite(MethodRefConstant *method_ref)
+{
+	if (!method_ref || !method_ref->clazz || !method_ref->nameType ||
+	    !method_ref->nameType->nameUtf8 || !method_ref->nameType->descUtf8)
+	{
+		return false;
+	}
+	const char *owner = method_ref->clazz->GetName();
+	const char *name = method_ref->nameType->nameUtf8->bytes;
+	if (!owner || !name)
+	{
+		return false;
+	}
+	if (strcmp(owner, "java/lang/invoke/MethodHandle") == 0)
+	{
+		return strcmp(name, "invoke") == 0 || strcmp(name, "invokeExact") == 0 ||
+		       strcmp(name, "invokeBasic") == 0;
+	}
+	if (strcmp(owner, "java/lang/invoke/VarHandle") == 0)
+	{
+		return IsVarHandleAccessMode(name);
+	}
+	return false;
+}
+
+bool StackFrame::BoxPolymorphicValue(DATA_TYPE type, Slot low, Slot high,
+                                     LPOBJECT_REF &boxed)
+{
+	boxed = NULL;
+	jvalue value;
+	memset(&value, 0, sizeof(value));
+	switch (type)
+	{
+	case DT_BOOL: value.z = low.blValue ? JNI_TRUE : JNI_FALSE; break;
+	case DT_BYTE: value.b = low.bValue; break;
+	case DT_CHAR: value.c = low.cValue; break;
+	case DT_SHORT: value.s = low.sValue; break;
+	case DT_INT: value.i = low.iValue; break;
+	case DT_FLOAT: value.f = low.fValue; break;
+	case DT_LONG:
+		{
+			WByteValue bv;
+			for (int k = 0; k < 4; k++)
+			{
+				bv.bytes[k] = low.bytes[k];
+				bv.bytes[4 + k] = high.bytes[k];
+			}
+			value.j = bv.lValue;
+			break;
+		}
+	case DT_DOUBLE:
+		{
+			WByteValue bv;
+			for (int k = 0; k < 4; k++)
+			{
+				bv.bytes[k] = low.bytes[k];
+				bv.bytes[4 + k] = high.bytes[k];
+			}
+			value.d = bv.dValue;
+			break;
+		}
+	default:
+		return false;
+	}
+	jobject object = DarksVM_BoxValue(type, value);
+	if (!object)
+	{
+		return false;
+	}
+	boxed = JniRef(object);
+	return true;
+}
+
+bool StackFrame::ExecutePolymorphic(MethodRefConstant *method_ref)
+{
+	const char *owner = method_ref->clazz->GetName();
+	const char *name = method_ref->nameType->nameUtf8->bytes;
+	const char *desc_bytes = method_ref->nameType->descUtf8->bytes;
+	if (!owner || !name || !desc_bytes)
+	{
+		return false;
+	}
+	std::vector<TypeDesc> arg_types;
+	TypeDesc result_type;
+	if (!parse_method_desc_type(desc_bytes, arg_types, result_type))
+	{
+		VMContext::pending_exception = CreateJavaException(
+			"java/lang/LinkageError", "malformed signature-polymorphic call site");
+		return false;
+	}
+	int arg_slots = 0;
+	for (size_t i = 0; i < arg_types.size(); i++)
+	{
+		arg_slots += SlotWidth(arg_types[i]);
+	}
+	if (op_stack->size() < arg_slots + 1)
+	{
+		return false;
+	}
+	int base = op_stack->size() - arg_slots;
+	Slot receiver;
+	if (!op_stack->get(base - 1, receiver))
+	{
+		return false;
+	}
+	if (!receiver.heapPtr)
+	{
+		VMContext::pending_exception = CreateJavaException(
+			"java/lang/NullPointerException", "null method/variable handle");
+		return false;
+	}
+	LPOBJECT_REF handle_ref = receiver.heapPtr;
+	GCRootScope root_handle(VMContext::object_heap, &handle_ref);
+	LPOBJECT_REF name_ref = NULL;
+	LPOBJECT_REF args_ref = NULL;
+	GCRootSet roots(VMContext::object_heap);
+	roots.Add(&name_ref);
+	roots.Add(&args_ref);
+	{
+		GCNativeScope no_gc(VMContext::object_heap);
+		if (!VMContext::object_heap->NewStringObject(
+				const_cast<char *>(name), static_cast<int>(strlen(name)), name_ref))
+		{
+			return false;
+		}
+		lpClass object_array = JniFindClass(NULL, "[Ljava/lang/Object;");
+		if (!object_array)
+		{
+			return false;
+		}
+		if (!VMContext::object_heap->NewObjectArrayObject(
+				static_cast<int>(arg_types.size()), object_array, args_ref))
+		{
+			return false;
+		}
+		lpObject args_obj = NULL;
+		if (!VMContext::object_heap->GetObject(args_ref, args_obj) || !args_obj ||
+		    !args_obj->array_var)
+		{
+			return false;
+		}
+		jobject *elements = static_cast<jobject *>(args_obj->array_var);
+		int slot_index = base;
+		for (size_t i = 0; i < arg_types.size(); i++)
+		{
+			DATA_TYPE type = arg_types[i].check_array
+				? DT_ARRAY : arg_types[i].data_type;
+			Slot low;
+			Slot high;
+			if (!op_stack->get(slot_index, low))
+			{
+				return false;
+			}
+			bool wide = SlotWidth(arg_types[i]) == 2;
+			if (wide && !op_stack->get(slot_index + 1, high))
+			{
+				return false;
+			}
+			if (type == DT_REF || type == DT_ARRAY)
+			{
+				elements[i] = JniObject(low.heapPtr);
+			}
+			else
+			{
+				LPOBJECT_REF boxed = NULL;
+				if (!BoxPolymorphicValue(type, low, high, boxed))
+				{
+					return false;
+				}
+				elements[i] = JniObject(boxed);
+			}
+			slot_index += wide ? 2 : 1;
+		}
+	}
+
+	bool is_var_handle = strcmp(owner, "java/lang/invoke/VarHandle") == 0;
+	const char *bridge_class_name = is_var_handle
+		? "java/lang/invoke/VarHandle" : "java/lang/invoke/MethodHandle";
+	const char *bridge_sig = is_var_handle
+		? "accessPolymorphic:(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"
+		: "invokePolymorphic:(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;";
+	lpClass bridge_class = NULL;
+	if (!class_loader->FindClass(bridge_class_name, bridge_class) || !bridge_class)
+	{
+		return false;
+	}
+	lpMethod bridge = NULL;
+	if (!bridge_class->FindMethod(const_cast<char *>(bridge_sig), bridge) || !bridge)
+	{
+		VMContext::pending_exception = CreateJavaException(
+			"java/lang/IncompatibleClassChangeError",
+			"signature-polymorphic bridge is missing");
+		return false;
+	}
+	std::vector<Slot> vars;
+	Slot handle_slot;
+	handle_slot.heapPtr = handle_ref;
+	vars.push_back(handle_slot);
+	Slot name_slot;
+	name_slot.heapPtr = name_ref;
+	vars.push_back(name_slot);
+	Slot args_slot;
+	args_slot.heapPtr = args_ref;
+	vars.push_back(args_slot);
+	Slot result;
+	bool result_wide = false;
+	if (!InvokeJavaSync(bridge_class, bridge, vars, result, result_wide))
+	{
+		return false;
+	}
+	for (int i = 0; i < arg_slots + 1; i++)
+	{
+		Slot ignored;
+		op_stack->pop(ignored);
+	}
+
+	DATA_TYPE return_type = result_type.check_array
+		? DT_ARRAY : result_type.data_type;
+	if (return_type == DT_VOID)
+	{
+		return true;
+	}
+	if (return_type == DT_REF || return_type == DT_ARRAY)
+	{
+		Slot slot;
+		slot.heapPtr = result.heapPtr;
+		op_stack->push(slot);
+		return true;
+	}
+	Slot unboxed;
+	bool unboxed_wide = false;
+	if (!UnboxWrapper(result.heapPtr, return_type, unboxed, unboxed_wide))
+	{
+		VMContext::pending_exception = CreateJavaException(
+			"java/lang/ClassCastException",
+			"handle returned an incompatible value");
+		return false;
+	}
+	op_stack->push(unboxed);
+	if (unboxed_wide)
+	{
+		WByteValue bv;
+		bv.lValue = unboxed.lValue;
+		Slot high;
+		high.set(bv.bytes + 4, 4);
+		op_stack->push(high);
+	}
+	return true;
+}
+
 bool StackFrame::ExecuteVirtual(int index, int type)
 {
 	MethodRefConstant *method_ref = (MethodRefConstant*)this->clazz->const_pool->GetConstant(index);
@@ -4183,6 +4465,10 @@ bool StackFrame::ExecuteVirtual(int index, int type)
 		VMContext::pending_exception = CreateJavaException(
 			"java/lang/NoSuchMethodError", "invalid method constant index");
 		return false;
+	}
+	if (IsPolymorphicCallSite(method_ref))
+	{
+		return ExecutePolymorphic(method_ref);
 	}
 	// Array classes have no parsed method table, so the generated
 	// `$VALUES.clone()` in enum values() (and manual array copying) is
@@ -5384,7 +5670,7 @@ bool UnboxWrapper(LPOBJECT_REF ref, DATA_TYPE target, Slot &value, bool &wide)
 	{
 		WByteValue bv;
 		if (target == DT_LONG) bv.lValue = stored.lValue; else bv.dValue = stored.dValue;
-		value.set(bv.bytes, 4);
+		value.set(bv.bytes, 8);
 		// Caller reads the high half separately in this case.
 		wide = true;
 		return true;
