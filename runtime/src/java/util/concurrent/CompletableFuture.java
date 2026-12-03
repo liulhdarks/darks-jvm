@@ -9,6 +9,11 @@ import java.util.function.Supplier;
 
 public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 {
+    // Default executor for the *Async factory and stage methods.  In the JDK
+    // this is ForkJoinPool.commonPool(); the pool runs tasks on coroutines, so
+    // a blocked supplier does not occupy an OS carrier.
+    private static final Executor ASYNC = ForkJoinPool.commonPool();
+
     private final Object lock = new Object();
     private final ArrayList<Runnable> dependents = new ArrayList<Runnable>();
     private T value;
@@ -219,8 +224,26 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public <U> CompletableFuture<U> thenApply(final Function<? super T, ? extends U> fn)
     {
+        return thenApply(fn, null);
+    }
+
+    public <U> CompletableFuture<U> thenApplyAsync(
+        final Function<? super T, ? extends U> fn)
+    {
+        return thenApply(fn, ASYNC);
+    }
+
+    public <U> CompletableFuture<U> thenApplyAsync(
+        final Function<? super T, ? extends U> fn, Executor executor)
+    {
+        return thenApply(fn, executor);
+    }
+
+    private <U> CompletableFuture<U> thenApply(
+        final Function<? super T, ? extends U> fn, Executor executor)
+    {
         final CompletableFuture<U> next = new CompletableFuture<U>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -250,8 +273,26 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public CompletableFuture<Void> thenAccept(final Consumer<? super T> action)
     {
+        return thenAccept(action, null);
+    }
+
+    public CompletableFuture<Void> thenAcceptAsync(
+        final Consumer<? super T> action)
+    {
+        return thenAccept(action, ASYNC);
+    }
+
+    public CompletableFuture<Void> thenAcceptAsync(
+        final Consumer<? super T> action, Executor executor)
+    {
+        return thenAccept(action, executor);
+    }
+
+    private CompletableFuture<Void> thenAccept(
+        final Consumer<? super T> action, Executor executor)
+    {
         final CompletableFuture<Void> next = new CompletableFuture<Void>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -282,8 +323,25 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public CompletableFuture<Void> thenRun(final Runnable action)
     {
+        return thenRun(action, null);
+    }
+
+    public CompletableFuture<Void> thenRunAsync(final Runnable action)
+    {
+        return thenRun(action, ASYNC);
+    }
+
+    public CompletableFuture<Void> thenRunAsync(
+        final Runnable action, Executor executor)
+    {
+        return thenRun(action, executor);
+    }
+
+    private CompletableFuture<Void> thenRun(
+        final Runnable action, Executor executor)
+    {
         final CompletableFuture<Void> next = new CompletableFuture<Void>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -315,8 +373,28 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
     public <U> CompletableFuture<U> thenCompose(
         final Function<? super T, ? extends CompletionStage<U>> fn)
     {
+        return thenCompose(fn, null);
+    }
+
+    public <U> CompletableFuture<U> thenComposeAsync(
+        final Function<? super T, ? extends CompletionStage<U>> fn)
+    {
+        return thenCompose(fn, ASYNC);
+    }
+
+    public <U> CompletableFuture<U> thenComposeAsync(
+        final Function<? super T, ? extends CompletionStage<U>> fn,
+        Executor executor)
+    {
+        return thenCompose(fn, executor);
+    }
+
+    private <U> CompletableFuture<U> thenCompose(
+        final Function<? super T, ? extends CompletionStage<U>> fn,
+        Executor executor)
+    {
         final CompletableFuture<U> next = new CompletableFuture<U>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -353,8 +431,28 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
     public <U> CompletableFuture<U> handle(
         final BiFunction<? super T, Throwable, ? extends U> fn)
     {
+        return handle(fn, null);
+    }
+
+    public <U> CompletableFuture<U> handleAsync(
+        final BiFunction<? super T, Throwable, ? extends U> fn)
+    {
+        return handle(fn, ASYNC);
+    }
+
+    public <U> CompletableFuture<U> handleAsync(
+        final BiFunction<? super T, Throwable, ? extends U> fn,
+        Executor executor)
+    {
+        return handle(fn, executor);
+    }
+
+    private <U> CompletableFuture<U> handle(
+        final BiFunction<? super T, Throwable, ? extends U> fn,
+        Executor executor)
+    {
         final CompletableFuture<U> next = new CompletableFuture<U>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -379,8 +477,28 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
     public CompletableFuture<T> whenComplete(
         final BiConsumer<? super T, ? super Throwable> action)
     {
+        return whenComplete(action, null);
+    }
+
+    public CompletableFuture<T> whenCompleteAsync(
+        final BiConsumer<? super T, ? super Throwable> action)
+    {
+        return whenComplete(action, ASYNC);
+    }
+
+    public CompletableFuture<T> whenCompleteAsync(
+        final BiConsumer<? super T, ? super Throwable> action,
+        Executor executor)
+    {
+        return whenComplete(action, executor);
+    }
+
+    private CompletableFuture<T> whenComplete(
+        final BiConsumer<? super T, ? super Throwable> action,
+        Executor executor)
+    {
         final CompletableFuture<T> next = new CompletableFuture<T>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -412,10 +530,29 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
         return next;
     }
 
-    public CompletableFuture<T> exceptionally(final Function<Throwable, ? extends T> fn)
+    public CompletableFuture<T> exceptionally(
+        final Function<Throwable, ? extends T> fn)
+    {
+        return exceptionally(fn, null);
+    }
+
+    public CompletableFuture<T> exceptionallyAsync(
+        final Function<Throwable, ? extends T> fn)
+    {
+        return exceptionally(fn, ASYNC);
+    }
+
+    public CompletableFuture<T> exceptionallyAsync(
+        final Function<Throwable, ? extends T> fn, Executor executor)
+    {
+        return exceptionally(fn, executor);
+    }
+
+    private CompletableFuture<T> exceptionally(
+        final Function<Throwable, ? extends T> fn, Executor executor)
     {
         final CompletableFuture<T> next = new CompletableFuture<T>();
-        onCompletion(new Runnable()
+        dispatch(executor, new Runnable()
         {
             public void run()
             {
@@ -445,21 +582,20 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public static <U> CompletableFuture<U> supplyAsync(final Supplier<U> supplier)
     {
-        CompletableFuture<U> future = new CompletableFuture<U>();
-        try
-        {
-            future.complete(supplier.get());
-        }
-        catch (Throwable t)
-        {
-            future.completeExceptionally(t);
-        }
-        return future;
+        return supplyAsync(supplier, ASYNC);
     }
 
     public static <U> CompletableFuture<U> supplyAsync(final Supplier<U> supplier,
                                                        Executor executor)
     {
+        if (supplier == null)
+        {
+            throw new NullPointerException("supplier");
+        }
+        if (executor == null)
+        {
+            throw new NullPointerException("executor");
+        }
         final CompletableFuture<U> future = new CompletableFuture<U>();
         executor.execute(new Runnable()
         {
@@ -480,21 +616,19 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public static CompletableFuture<Void> runAsync(final Runnable runnable)
     {
-        CompletableFuture<Void> future = new CompletableFuture<Void>();
-        try
-        {
-            runnable.run();
-            future.complete(null);
-        }
-        catch (Throwable t)
-        {
-            future.completeExceptionally(t);
-        }
-        return future;
+        return runAsync(runnable, ASYNC);
     }
 
     public static CompletableFuture<Void> runAsync(final Runnable runnable, Executor executor)
     {
+        if (runnable == null)
+        {
+            throw new NullPointerException("runnable");
+        }
+        if (executor == null)
+        {
+            throw new NullPointerException("executor");
+        }
         final CompletableFuture<Void> future = new CompletableFuture<Void>();
         executor.execute(new Runnable()
         {
@@ -516,20 +650,81 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
 
     public static CompletableFuture<Void> allOf(CompletableFuture<?>... futures)
     {
-        CompletableFuture<Void> result = new CompletableFuture<Void>();
-        try
+        if (futures == null)
         {
-            for (int i = 0; i < futures.length; i++)
-            {
-                futures[i].join();
-            }
-            result.complete(null);
+            throw new NullPointerException("futures");
         }
-        catch (Throwable t)
+        final CompletableFuture<Void> result = new CompletableFuture<Void>();
+        if (futures.length == 0)
         {
-            result.completeExceptionally(t);
+            result.complete(null);
+            return result;
+        }
+        final AllOfCounter counter = new AllOfCounter(result, futures.length);
+        for (int i = 0; i < futures.length; i++)
+        {
+            if (futures[i] == null)
+            {
+                result.completeExceptionally(new NullPointerException());
+                return result;
+            }
+            final CompletableFuture<?> input = futures[i];
+            input.onCompletion(new Runnable()
+            {
+                public void run()
+                {
+                    Throwable cause = input.failureInternal();
+                    if (cause == null && input.isCancelledInternal())
+                    {
+                        cause = new CancellationException();
+                    }
+                    counter.completed(cause);
+                }
+            });
         }
         return result;
+    }
+
+    // Completes the allOf future only after every input reported, without
+    // blocking the caller (the previous implementation joined each future).
+    private static final class AllOfCounter
+    {
+        private final CompletableFuture<Void> result;
+        private int remaining;
+        private Throwable failure;
+
+        AllOfCounter(CompletableFuture<Void> result, int count)
+        {
+            this.result = result;
+            this.remaining = count;
+        }
+
+        void completed(Throwable cause)
+        {
+            boolean last;
+            Throwable pending;
+            synchronized (this)
+            {
+                if (cause != null && failure == null)
+                {
+                    failure = cause;
+                }
+                remaining--;
+                last = remaining == 0;
+                pending = failure;
+            }
+            if (last)
+            {
+                if (pending != null)
+                {
+                    result.completeExceptionally(pending);
+                }
+                else
+                {
+                    result.complete(null);
+                }
+            }
+        }
     }
 
     public static CompletableFuture<Object> anyOf(CompletableFuture<?>... futures)
@@ -569,6 +764,48 @@ public class CompletableFuture<T> implements Future<T>, CompletionStage<T>
         if (runNow)
         {
             action.run();
+        }
+    }
+
+    // executor == null: the non-async stage methods, which run inline on the
+    // completing thread like the JDK.  Otherwise the action is handed to the
+    // executor once this stage completes.
+    private void dispatch(Executor executor, Runnable action)
+    {
+        if (executor == null)
+        {
+            onCompletion(action);
+        }
+        else
+        {
+            onCompletionAsync(action, executor);
+        }
+    }
+
+    private void onCompletionAsync(final Runnable action, final Executor executor)
+    {
+        if (executor == null)
+        {
+            throw new NullPointerException("executor");
+        }
+        boolean runNow;
+        synchronized (lock)
+        {
+            runNow = completed;
+            if (!runNow)
+            {
+                dependents.add(new Runnable()
+                {
+                    public void run()
+                    {
+                        executor.execute(action);
+                    }
+                });
+            }
+        }
+        if (runNow)
+        {
+            executor.execute(action);
         }
     }
 

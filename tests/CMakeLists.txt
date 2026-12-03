@@ -122,6 +122,8 @@ if(JAVAC)
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MainMonitorHandoff.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/TimedWait.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ThreadDiagTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/CompletableFutureAsyncTest.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/java/concurrent/ForkJoinFlowTest.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/MonitorDeadlock.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/JoinCycle.java"
         "${CMAKE_CURRENT_SOURCE_DIR}/java/threads/ChannelCycle.java"
@@ -1542,6 +1544,28 @@ if(JAVAC)
                 -DEXPECT_RC=0 -DTIMEOUT=180
                 "-DEXPECT_TEXT=thread-diag ok"
                 "-DEXPECT_TEXT2=darks-jvm: thread dump"
+                -P "${CHECK}")
+    endforeach()
+
+    # ------------------------------------------------------------------
+    # CompletableFuture / ForkJoinPool / Flow.  supplyAsync and the *Async
+    # stages must run on pool workers, allOf must not block the caller, and
+    # recursive fork/join work must finish with a bounded worker count.
+    # ------------------------------------------------------------------
+    foreach(mp 1 4)
+        add_test(NAME concurrent_CompletableFutureAsync_mp${mp}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPROG=${CMAKE_COMMAND}"
+                "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};CompletableFutureAsyncTest"
+                -DEXPECT_RC=0 -DTIMEOUT=180
+                "-DEXPECT_TEXT=completable-future async: ok checks=.* failures=0"
+                -P "${CHECK}")
+        add_test(NAME concurrent_ForkJoinFlow_mp${mp}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DPROG=${CMAKE_COMMAND}"
+                "-DARGS=-E;env;DARKS_JVM_MP=${mp};${JVM};-cp;${CLASSES_DIR};ForkJoinFlowTest"
+                -DEXPECT_RC=0 -DTIMEOUT=180
+                "-DEXPECT_TEXT=forkjoin flow: ok checks=.* failures=0"
                 -P "${CHECK}")
     endforeach()
 
