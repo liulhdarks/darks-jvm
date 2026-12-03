@@ -65,8 +65,11 @@ bool VMContext::destroy()
 	// constant pools; stop it before this teardown frees them.
 	darksllvm::Shutdown();
 	// Class statics belong to this VM instance; drop them before the heap
-	// so the field values do not outlive the objects they point to.
+	// so the field values do not outlive the objects they point to.  The
+	// FieldValues are retired first because interpreter caches may still name
+	// them, and released once no GetStatic can run any more.
 	MethodArea::ClearStaticFields();
+	MethodArea::ReleaseRetiredStaticFields();
 	VMContext::pending_exception = NULL;
 	if (object_heap)
 	{

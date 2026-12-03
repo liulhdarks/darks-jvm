@@ -100,6 +100,92 @@ static bool string_value_length(lpObjectHeap heap, LPOBJECT_REF ref, int &length
 	return true;
 }
 
+// Reads the JDK 11 String layout directly: coder plus the byte[] length.
+static bool string_coder_and_bytes(lpObjectHeap heap, LPOBJECT_REF ref,
+                                   int &coder, int &value_bytes)
+{
+	coder = -1;
+	value_bytes = -1;
+	lpObject obj = NULL;
+	if (!heap->GetObject(ref, obj) || !obj || !obj->obj_class)
+	{
+		return false;
+	}
+	std::map<std::string, lpField>::iterator value_it =
+		obj->obj_class->fields_map.find("value:[B");
+	if (value_it == obj->obj_class->fields_map.end())
+	{
+		return false;
+	}
+	lpFieldValue value_fv = obj->GetFieldValue(value_it->second);
+	if (!value_fv || !value_fv->field_value.heapPtr)
+	{
+		return false;
+	}
+	lpObject bytes = NULL;
+	if (!heap->GetObject(value_fv->field_value.heapPtr, bytes) || !bytes)
+	{
+		return false;
+	}
+	value_bytes = bytes->array_length;
+	std::map<std::string, lpField>::iterator coder_it =
+		obj->obj_class->fields_map.find("coder:B");
+	if (coder_it == obj->obj_class->fields_map.end())
+	{
+		return false;
+	}
+	lpFieldValue coder_fv = obj->GetFieldValue(coder_it->second);
+	if (!coder_fv)
+	{
+		return false;
+	}
+	coder = coder_fv->field_value.bValue;
+	return true;
+}
+
+// Counts the interpreter caches that would hand out a static FieldValue
+// without resolving it again.  A pointer that survives a clear or a removal
+// is what made a later getstatic read released storage.
+static size_t resolved_static_cache_count()
+{
+	size_t count = 0;
+	const std::vector<ClassLoader *> &loaders = DarksVM_AllClassLoaders();
+	for (size_t l = 0; l < loaders.size(); l++)
+	{
+		ClassLoader *loader = loaders[l];
+		if (!loader)
+		{
+			continue;
+		}
+		const std::map<std::string, lpClass> &classes = loader->GetClasses();
+		for (std::map<std::string, lpClass>::const_iterator it = classes.begin();
+		     it != classes.end(); ++it)
+		{
+			lpClass clazz = it->second;
+			if (!clazz || !clazz->const_pool)
+			{
+				continue;
+			}
+			const int size = clazz->const_pool->size();
+			for (int i = 1; i <= size; i++)
+			{
+				lpConstant constant = clazz->const_pool->GetConstant(i);
+				if (!constant || constant->tag != FIELDREF_CONSTANT)
+				{
+					continue;
+				}
+				FieldRefConstant *frc =
+					static_cast<FieldRefConstant *>(constant);
+				if (frc->resolved_static_value.load(std::memory_order_acquire))
+				{
+					count++;
+				}
+			}
+		}
+	}
+	return count;
+}
+
 int main(int argc, char **argv)
 {
 	std::string classes_dir = ".";
@@ -287,7 +373,9 @@ int main(int argc, char **argv)
 		// reference must not be dereferenced after collection.
 		OBJECT_REF static_index = *static_target;
 
-		MethodArea::ClearStaticFields();
+		// Remove just this field: a global clear would also reset the
+		// String statics the rest of the test relies on.
+		MethodArea::RemoveStaticField(key);
 		heap->gc();
 		CHECK(static_index > 0 && static_cast<size_t>(static_index) < heap->objs.size());
 		CHECK(heap->objs[static_cast<size_t>(static_index)] == NULL);
@@ -1174,16 +1262,59 @@ int main(int argc, char **argv)
 		            reached ? 1 : 0, now == payload_obj ? 1 : 0);
 	}
 
+	// ---------------------------------------------------------------- (m)
+	// A getstatic reuses the FieldValue its FieldRefConstant resolved.  Remove
+	// a real static field and make the interpreter read it again: the access
+	// has to resolve a fresh default instead of the detached storage, which is
+	// what a later getstatic hit after a clear (ASan heap-use-after-free in
+	// OperStack::push through StackFrame::GetStatic).  String(char[]) re-reads
+	// String.COMPACT_STRINGS, so the coder of the result separates the two
+	// cases: a stale cache still says true and yields a LATIN1 value.
+	{
+		// A tolerated allocation failure in (d) can leave an exception
+		// pending; the embedded interpreter refuses to run a new method
+		// while one is set.
+		VMContext::SetPendingException(NULL);
+		char compact_key[] = "java/lang/String.COMPACT_STRINGS:Z";
+		CHECK(MethodArea::GetStaticField(compact_key) != NULL);
+		MethodArea::RemoveStaticField(compact_key);
+		CHECK(MethodArea::GetStaticField(compact_key) == NULL);
+
+		char utf16_text[] = "utf16-text";
+		LPOBJECT_REF utf16_ref = NULL;
+		CHECK(heap->NewStringObject(utf16_text, 10, utf16_ref));
+		int coder = -1;
+		int value_bytes = -1;
+		CHECK(string_coder_and_bytes(heap, utf16_ref, coder, value_bytes));
+		CHECK(coder == 1);
+		CHECK(value_bytes == 20);
+	}
+
+	// Everything the rounds above allocated must be collectable; the objects
+	// the class statics still hold are legitimately rooted until the clear.
+	heap->gc();
+	heap->DrainPendingFreeAll();
+	CHECK(heap->LiveObjectCount() == permanent_live);
+	CHECK(resolved_static_cache_count() > 0);
+
 	// Release the last roots and collect everything.
 	MethodArea::ClearStaticFields();
 	heap->gc();
 	heap->DrainPendingFreeAll();
 	CHECK(heap->MeasureLiveBytesForTest() == heap->LiveBytes());
-	CHECK(heap->LiveObjectCount() == permanent_live);
+	// Clearing also unroots the objects the statics held, so the floor can
+	// drop below the snapshot taken while they were still reachable.
+	CHECK(heap->LiveObjectCount() <= permanent_live);
+	const size_t cleared_live = heap->LiveObjectCount();
+	heap->gc();
+	heap->DrainPendingFreeAll();
+	CHECK(heap->LiveObjectCount() == cleared_live);
 	// The index must be exactly the set of live objects after the final
 	// collection, in either maintenance mode.
 	CHECK(heap->RefIndexMatchesHeap());
 	CHECK(heap->RefIndexEntries() == heap->LiveObjectCount());
+	// No interpreter cache may still name a FieldValue the clear released.
+	CHECK(resolved_static_cache_count() == 0);
 
 	delete plain_class;
 
