@@ -45,7 +45,7 @@ public:
 			return false;
 		}
 		const size_t mask = keys.size() - 1;
-		size_t i = Hash(key) & mask;
+		size_t i = HashKey(key) & mask;
 		for (;;)
 		{
 			const OBJECT_REF *k = keys[i];
@@ -81,7 +81,7 @@ public:
 			return;
 		}
 		const size_t mask = keys.size() - 1;
-		size_t i = Hash(key) & mask;
+		size_t i = HashKey(key) & mask;
 		for (;;)
 		{
 			const OBJECT_REF *k = keys[i];
@@ -134,12 +134,17 @@ private:
 		return reinterpret_cast<const OBJECT_REF *>(static_cast<uintptr_t>(1));
 	}
 
-	static size_t Hash(const OBJECT_REF *p)
+public:
+	// Stable hash of the address of an object's index field.  ShardedRefIndex
+	// picks a shard with the same function, so a key always lands in one table.
+	static size_t HashKey(const OBJECT_REF *p)
 	{
 		size_t h = reinterpret_cast<size_t>(p) >> 3;
 		h *= static_cast<size_t>(0x9E3779B97F4A7C15ull);
 		return h ^ (h >> 29);
 	}
+
+private:
 
 	void Grow()
 	{
@@ -154,7 +159,7 @@ private:
 	void Insert(const OBJECT_REF *key, OBJECT_REF value)
 	{
 		const size_t mask = keys.size() - 1;
-		size_t i = Hash(key) & mask;
+		size_t i = HashKey(key) & mask;
 		size_t tomb = static_cast<size_t>(-1);
 		for (;;)
 		{
@@ -214,6 +219,123 @@ private:
 };
 
 
+// Address -> slot map split into independent tables so allocations from many
+// workers do not serialise on one lock.  The first TLAB version kept every
+// insertion under VMLock, which made the thread-local batches pointless: the
+// per-object index update still took the global heap lock.  A key hashes to
+// exactly one shard, so lookup, insert and erase only ever touch that shard;
+// whole-heap operations (rebuild, size, compaction) visit the shards one at a
+// time.  All shard mutations take the shard's mutex, never VMLock, so a fast
+// allocation can update the index without the heap lock.
+class ShardedRefIndex
+{
+public:
+	static const size_t kShards = 64;
+
+	ShardedRefIndex() : shard_mutexes() {}
+
+	size_t size() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < kShards; i++)
+		{
+			std::lock_guard<std::mutex> lk(shard_mutexes[i]);
+			total += shards[i].size();
+		}
+		return total;
+	}
+
+	size_t capacity() const
+	{
+		size_t total = 0;
+		for (size_t i = 0; i < kShards; i++)
+		{
+			std::lock_guard<std::mutex> lk(shard_mutexes[i]);
+			total += shards[i].capacity();
+		}
+		return total;
+	}
+
+	void clear()
+	{
+		for (size_t i = 0; i < kShards; i++)
+		{
+			std::lock_guard<std::mutex> lk(shard_mutexes[i]);
+			shards[i].clear();
+		}
+	}
+
+	bool lookup(const OBJECT_REF *key, OBJECT_REF &value) const
+	{
+		if (!key)
+		{
+			return false;
+		}
+		const size_t shard = ShardOf(key);
+		std::lock_guard<std::mutex> lk(shard_mutexes[shard]);
+		return shards[shard].lookup(key, value);
+	}
+
+	void set(const OBJECT_REF *key, OBJECT_REF value)
+	{
+		if (!key)
+		{
+			return;
+		}
+		const size_t shard = ShardOf(key);
+		std::lock_guard<std::mutex> lk(shard_mutexes[shard]);
+		shards[shard].set(key, value);
+	}
+
+	void erase(const OBJECT_REF *key)
+	{
+		if (!key)
+		{
+			return;
+		}
+		const size_t shard = ShardOf(key);
+		std::lock_guard<std::mutex> lk(shard_mutexes[shard]);
+		shards[shard].erase(key);
+	}
+
+	bool sparse() const
+	{
+		for (size_t i = 0; i < kShards; i++)
+		{
+			std::lock_guard<std::mutex> lk(shard_mutexes[i]);
+			if (shards[i].sparse())
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void compact()
+	{
+		for (size_t i = 0; i < kShards; i++)
+		{
+			std::lock_guard<std::mutex> lk(shard_mutexes[i]);
+			if (shards[i].sparse())
+			{
+				shards[i].compact();
+			}
+		}
+	}
+
+private:
+	// The top bits of the mixing hash spread adjacent object addresses over the
+	// whole shard range.
+	static size_t ShardOf(const OBJECT_REF *key)
+	{
+		return (RefIndexTable::HashKey(key) >> 57) & (kShards - 1);
+	}
+
+	RefIndexTable shards[kShards];
+	mutable std::mutex shard_mutexes[kShards];
+};
+
+
 // Heap object table: slot index -> lpObject, slot 0 unused so that a zero
 // reference means null.  Objects never move and a reference (LPOBJECT_REF) is
 // the address of the object's index field, so the table only maps a stable
@@ -255,7 +377,7 @@ public:
 		{
 			return NULL;
 		}
-		return chunk->slots[index & kChunkMask].load(std::memory_order_relaxed);
+		return chunk->slots[index & kChunkMask].load(std::memory_order_acquire);
 	}
 
 	// Reserve slots up front; chunks are created on first write and every
@@ -265,6 +387,42 @@ public:
 		clear();
 		EnsureTop(slots);
 		count_.store(slots, std::memory_order_release);
+	}
+
+	// Makes [first, last) addressable: creates the chunks covering it and
+	// publishes a size of at least last.  A caller that hands slots out from a
+	// thread-local batch reserves the whole batch once, then fills each slot
+	// with Put without taking the table's writer lock again.  Callers serialise
+	// Reserve with the other writers.
+	void Reserve(size_t first, size_t last)
+	{
+		if (last <= first)
+		{
+			return;
+		}
+		const size_t current = count_.load(std::memory_order_relaxed);
+		EnsureTop(last);
+		const size_t first_chunk = first >> kChunkShift;
+		const size_t last_chunk = (last - 1) >> kChunkShift;
+		for (size_t c = first_chunk; c <= last_chunk; c++)
+		{
+			EnsureChunk(c << kChunkShift);
+		}
+		if (last > current)
+		{
+			count_.store(last, std::memory_order_release);
+		}
+	}
+
+	// Fills a slot below size() whose chunk was created by Reserve.  The caller
+	// owns the slot exclusively; the release store pairs with the readers'
+	// acquire load, so an object published this way is visible once a reader
+	// reaches the handshake that orders it with the publisher.
+	void Put(size_t index, lpObject value)
+	{
+		Chunk **top = top_.load(std::memory_order_acquire);
+		Chunk *chunk = top[index >> kChunkShift];
+		chunk->slots[index & kChunkMask].store(value, std::memory_order_release);
 	}
 
 	// Writer-side publish.  The slot is stored before the size that covers it
@@ -277,7 +435,7 @@ public:
 			EnsureTop(index + 1);
 		}
 		Chunk *chunk = EnsureChunk(index);
-		chunk->slots[index & kChunkMask].store(value, std::memory_order_relaxed);
+		chunk->slots[index & kChunkMask].store(value, std::memory_order_release);
 		if (grow)
 		{
 			count_.store(index + 1, std::memory_order_release);
@@ -733,7 +891,7 @@ public:
 
 	// ---- statistics -------------------------------------------------------
 	size_t LiveBytes() const { return live_bytes; }
-	size_t LiveObjectCount() const { return live_objects; }
+	size_t LiveObjectCount() const { return live_objects.load(); }
 	int GcRuns() const { return gc_runs; }
 	size_t TotalFreedBytes() const { return gc_freed_total; }
 	size_t LastFreedBytes() const { return gc_freed_last; }
@@ -867,6 +1025,27 @@ private:
 	// allocation of the object or its array payload.
 	bool AdmitObject(lpObject obj, LPOBJECT_REF &object_ref);
 
+	// ---- thread-local slot batches (TLAB) ---------------------------------
+	// True when a lock-free admission cannot race the collector: the calling
+	// thread is a scheduler worker outside native code (so the next
+	// stop-the-world pause will wait for it) and no cycle or deferred sweep is
+	// using the shareable structures.
+	bool FastTrackEligible() const;
+	// Takes the next slot from the calling worker's batch, refilling it under
+	// a short VMLock when exhausted.  Returns false only when the refill found
+	// no slot at all.
+	bool AcquireTlabSlot(OBJECT_REF &slot);
+	// Refills the calling worker's batch from the recycled slots and the slot
+	// sequence.  Holds VMLock: it drains the lazy dead set and reserves the new
+	// slots' chunks so the per-object publish needs no lock.
+	bool RefillTlab();
+	// Charges bytes to the live accounting without the heap lock, refusing when
+	// the reservation would cross -Xmx.
+	bool TryChargeBytes(size_t bytes);
+	// Fast admission: batch slot + live charge + slot/index publish with no
+	// VMLock.  Returns false when the caller must use the locked path.
+	bool AdmitFast(lpObject obj, LPOBJECT_REF &object_ref);
+
 	void ConfigureFromEnvironment();
 
 	// Resolves the heap limits from the requested -Xms/-Xmx values, falling
@@ -903,7 +1082,7 @@ private:
 	std::vector<unsigned char> marked;
 	std::vector<OBJECT_REF> mark_stack;
 	std::vector<OBJECT_REF> weak_reference_objects;
-	RefIndexTable ref_index;
+	ShardedRefIndex ref_index;
 	bool ref_index_incremental;
 	bool ref_index_shrink_pending;
 	bool lazy_sweep;
@@ -973,7 +1152,9 @@ private:
 	int gc_runs;
 	size_t gc_freed_total;
 	size_t gc_freed_last;
-	size_t live_objects;
+	// Incremented by fast admissions without VMLock and recounted by the
+	// sweeper, so the two sides cannot lose an update.
+	std::atomic<size_t> live_objects;
 
 	// Diagnostic breakdown of the last root scan (printed under DARKS_GCSTATS).
 	double root_thread_ms;

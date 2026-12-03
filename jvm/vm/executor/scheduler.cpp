@@ -2169,6 +2169,17 @@ void Scheduler::ExitNative()
 	}
 }
 
+bool Scheduler::WorkerAtSafepoint() const
+{
+	// A carrier that is not inside foreign code reaches a safepoint poll on its
+	// own, so SafepointBegin waits for it and a collection cannot overlap the
+	// heap writes it makes after this call.  Threads with no scheduler identity
+	// (VM bootstrap, embedder callbacks) and threads inside native calls are
+	// skipped by the handshake and must keep the locked allocation path.
+	WorkerInfo *w = t_worker;
+	return w != NULL && !w->in_native.load(std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Stop-the-world
 // ---------------------------------------------------------------------------

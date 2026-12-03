@@ -1002,6 +1002,28 @@ if(JAVAC)
                 "-DEXPECT_TEXT3=\\[tlabshadow\\]\\ allocs=[1-9][0-9]*\\ refills=[1-9][0-9]*\\ batch=64\\ mismatches=0"
                 -P "${CHECK}")
 
+    # Production TLAB path on four workers with a threshold that forces
+    # collections during the run: the sum proves every fast-admitted object was
+    # published exactly once, and the counters prove the batches (not the locked
+    # path) carried most of the allocations.
+    add_test(NAME tlab_live
+        COMMAND "${CMAKE_COMMAND}" -DPROG=${JVM}
+                "-DARGS=-cp;${CLASSES_DIR};TlabAlloc" -DEXPECT_RC=0
+                "-DENV_VARS=DARKS_TLAB_STATS=1;DARKS_TLAB_BATCH=64;DARKS_JVM_MP=4;DARKS_JVM_GC_THRESHOLD=1048576"
+                "-DEXPECT_TEXT=tlab\ sum=5000200000"
+                "-DEXPECT_TEXT2=tlab\ alloc:\ ok"
+                "-DEXPECT_TEXT3=\\[tlab\\]\\ fast=[1-9][0-9]*\\ slow=[0-9]+\\ refills=[1-9][0-9]*\\ batch=64"
+                -P "${CHECK}")
+
+    # GC stress on four workers so the collector and the lock-free admissions
+    # run side by side; the survivor checks are the correctness assertion.
+    add_test(NAME gc_stress_mp4
+        COMMAND "${CMAKE_COMMAND}" -DPROG=${CMAKE_COMMAND}
+                "-DARGS=-E;env;DARKS_JVM_MP=4;DARKS_JVM_GC_THRESHOLD=4096;DARKS_JVM_GC_LOG=1;${JVM};-cp;${CLASSES_DIR};GcStress"
+                -DEXPECT_RC=0 "-DEXPECT_TEXT=gc: local array survived"
+                "-DEXPECT_TEXT2=gc: static array survived"
+                "-DEXPECT_TEXT3=gc: local chain survived" -P "${CHECK}")
+
     add_test(NAME gc_stress_cms
         COMMAND "${CMAKE_COMMAND}" -DPROG=${CMAKE_COMMAND}
                 "-DARGS=-E;env;DARKS_JVM_GC_IMPL=cms;DARKS_JVM_GC_THRESHOLD=4096;DARKS_JVM_GC_LOG=1;${JVM};-cp;${CLASSES_DIR};GcStress"

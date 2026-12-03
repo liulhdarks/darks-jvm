@@ -113,6 +113,52 @@ void PrintTlabShadow()
 	        tlab_shadow_mismatches.load(std::memory_order_relaxed));
 }
 
+// ---- thread-local slot batches (TLAB) ------------------------------------
+// Each worker takes a batch of object-table slots under one VMLock and then
+// publishes objects into them without the heap lock.  The batch keeps the
+// same admission checks as the locked path (-Xmx reservation and live
+// accounting), and a worker holding a slot cannot be paused between taking it
+// and filling it, so the collector never observes a half-published object.
+const size_t kTlabMaxBatch = 1024;
+
+struct TlabBatch
+{
+	const void *heap;
+	unsigned long long generation;
+	size_t next;
+	size_t end;
+	OBJECT_REF slots[kTlabMaxBatch];
+};
+
+// Bumped by every ObjectHeap::initialize.  A process can create more than one
+// heap at the same address (tests do), so the owner check also compares this.
+std::atomic<unsigned long long> tlab_heap_generation(0);
+
+thread_local TlabBatch tlab_batch = { NULL, 0, 0, 0 };
+
+std::atomic<unsigned long long> tlab_fast_allocs(0);
+std::atomic<unsigned long long> tlab_slow_allocs(0);
+std::atomic<unsigned long long> tlab_refills(0);
+
+bool TlabStatsEnabled()
+{
+	static const bool enabled = getenv("DARKS_TLAB_STATS") != NULL;
+	return enabled;
+}
+
+void PrintTlabStats()
+{
+	if (!TlabStatsEnabled())
+	{
+		return;
+	}
+	fprintf(stderr, "[tlab] fast=%llu slow=%llu refills=%llu batch=%zu\n",
+	        tlab_fast_allocs.load(std::memory_order_relaxed),
+	        tlab_slow_allocs.load(std::memory_order_relaxed),
+	        tlab_refills.load(std::memory_order_relaxed),
+	        TlabBatchSize());
+}
+
 // Sliced marking budget.  A bounded pause scans a sixteenth of the slot table,
 // clamped to this range, and never spends more than kMarkSliceMillis of trace
 // work (petclinic traces an object in roughly 0.6 us, so the upper bound is
@@ -395,6 +441,9 @@ bool ObjectHeap::initialize(int init_size)
 		        initial_heap_bytes, max_heap_bytes, objs.size(),
 		        base_threshold);
 	}
+	// Any thread-local slot batch from a previous heap (or a previous VM in
+	// this process) is stale now, even if the new heap reuses its address.
+	tlab_heap_generation.fetch_add(1);
 	return true;
 }
 
@@ -524,11 +573,168 @@ void ObjectHeap::AccountAllocation(lpObject obj)
 		return;
 	}
 	live_bytes += ObjectBytes(obj);
-	live_objects++;
+	live_objects.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ObjectHeap::FastTrackEligible() const
+{
+	// A thread already holding VMLock keeps the locked path: its caller may be
+	// in the middle of other heap work, and the refill would recurse into the
+	// lock.  A worker inside foreign code, or a thread with no scheduler
+	// identity, is skipped by the stop-the-world handshake, so any slot it
+	// published without the lock could race the collector.
+	if (VMLockHeldByCurrentThread() ||
+	    !Scheduler::Instance().WorkerAtSafepoint())
+	{
+		return false;
+	}
+	// An open cycle marks every allocation (allocate black) while the marker
+	// reads the slot table, and the deferred sweep classifies the slot range.
+	// Both keep the allocator on the path that updates marked[] under VMLock.
+	if (mark_cycle_active.load(std::memory_order_relaxed) ||
+	    cms_sweep_pending.load(std::memory_order_relaxed) ||
+	    in_gc.load(std::memory_order_relaxed))
+	{
+		return false;
+	}
+	// The error object must bypass -Xmx; the locked path already does that and
+	// this keeps the two admission paths from disagreeing about the limit.
+	if (oom_in_progress.load(std::memory_order_relaxed) ||
+	    VMContext::pending_exception)
+	{
+		return false;
+	}
+	return true;
+}
+
+bool ObjectHeap::AcquireTlabSlot(OBJECT_REF &slot)
+{
+	TlabBatch &batch = tlab_batch;
+	const unsigned long long generation =
+		tlab_heap_generation.load(std::memory_order_relaxed);
+	if (batch.heap != this || batch.generation != generation)
+	{
+		// A process can create more than one heap (tests do); a batch belongs
+		// to exactly one of them.
+		batch.heap = this;
+		batch.generation = generation;
+		batch.next = 0;
+		batch.end = 0;
+	}
+	if (batch.next >= batch.end && !RefillTlab())
+	{
+		return false;
+	}
+	slot = batch.slots[batch.next++];
+	return true;
+}
+
+bool ObjectHeap::RefillTlab()
+{
+	TlabBatch &batch = tlab_batch;
+	const size_t wanted = TlabBatchSize();
+	VMLock lk;
+	// Keep the lazy teardown paced like the locked path did: one bounded chunk
+	// of the previous dead set per batch refill.
+	if (!(cms_mode && mark_cycle_active.load()) && !pending_free.empty())
+	{
+		SweepPending(kAllocSweepChunk);
+	}
+	size_t count = 0;
+	while (count < wanted && !free_indices.empty())
+	{
+		batch.slots[count++] = free_indices.back();
+		free_indices.pop_back();
+	}
+	if (count < wanted)
+	{
+		// New slots: reserve their chunks and publish the size once, so the
+		// per-object publish below is a plain store into an existing chunk.
+		const size_t fresh = wanted - count;
+		const size_t first = static_cast<size_t>(sequence);
+		objs.Reserve(first, first + fresh);
+		for (size_t i = 0; i < fresh; i++)
+		{
+			batch.slots[count++] = sequence++;
+		}
+	}
+	batch.heap = this;
+	batch.next = 0;
+	batch.end = count;
+	tlab_refills.fetch_add(1, std::memory_order_relaxed);
+	return count > 0;
+}
+
+bool ObjectHeap::TryChargeBytes(size_t bytes)
+{
+	if (max_heap_bytes == 0 ||
+	    oom_in_progress.load(std::memory_order_relaxed) ||
+	    VMContext::pending_exception)
+	{
+		live_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		return true;
+	}
+	size_t current = live_bytes.load(std::memory_order_relaxed);
+	for (;;)
+	{
+		if (current + bytes > max_heap_bytes)
+		{
+			// The locked path finishes the deferred dead set and re-checks, so
+			// let it decide instead of failing the allocation here.
+			return false;
+		}
+		if (live_bytes.compare_exchange_weak(current, current + bytes,
+		                                     std::memory_order_relaxed))
+		{
+			return true;
+		}
+	}
+}
+
+bool ObjectHeap::AdmitFast(lpObject obj, LPOBJECT_REF &object_ref)
+{
+	if (!FastTrackEligible())
+	{
+		return false;
+	}
+	OBJECT_REF slot = 0;
+	if (!AcquireTlabSlot(slot))
+	{
+		return false;
+	}
+	if (!TryChargeBytes(ObjectBytes(obj)))
+	{
+		// Hand the slot back to the batch; the locked path below decides.
+		tlab_batch.next--;
+		return false;
+	}
+	static std::once_flag once;
+	if (TlabStatsEnabled())
+	{
+		std::call_once(once, []
+		{
+			std::atexit(PrintTlabStats);
+		});
+	}
+	obj->index = slot;
+	objs.Put(static_cast<size_t>(slot), obj);
+	if (ref_index_incremental)
+	{
+		ref_index.set(&obj->index, slot);
+	}
+	live_objects.fetch_add(1, std::memory_order_relaxed);
+	tlab_fast_allocs.fetch_add(1, std::memory_order_relaxed);
+	NoteTlabShadow();
+	object_ref = &obj->index;
+	return true;
 }
 
 bool ObjectHeap::AdmitObject(lpObject obj, LPOBJECT_REF &object_ref)
 {
+	if (AdmitFast(obj, object_ref))
+	{
+		return true;
+	}
 	// The object is fully built but unreachable (no slot, no root), so a
 	// collection cannot observe it.  Only publishing it, the -Xmx check that
 	// must not race another admission and the accounting need the lock.
@@ -543,6 +749,7 @@ bool ObjectHeap::AdmitObject(lpObject obj, LPOBJECT_REF &object_ref)
 		return false;
 	}
 	AccountAllocation(obj);
+	tlab_slow_allocs.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
@@ -891,7 +1098,7 @@ void ObjectHeap::RepairRefIndexIfNeeded()
 	// recounts), so a size mismatch means the bookkeeping diverged from the
 	// heap.  Rebuild from the slot vector and let the next run proceed
 	// incrementally again; a healthy run never takes this path.
-	if (ref_index.size() == live_objects)
+	if (ref_index.size() == live_objects.load())
 	{
 		return;
 	}
@@ -1468,7 +1675,7 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 	const size_t slots_before = objs.size();
 	const size_t free_before = free_indices.size();
 	const size_t live_bytes_before = live_bytes;
-	const size_t live_objects_before = live_objects;
+	const size_t live_objects_before = live_objects.load();
 	const size_t threshold_before = threshold;
 	std::string trigger_frame;
 	{
@@ -1552,7 +1759,7 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 
 	const GcClock::time_point sweep_done = GcClock::now();
 	live_bytes = live;
-	live_objects = live_count;
+	live_objects.store(live_count);
 	// A large drop in live objects leaves the hash table oversized.  Only
 	// record the intent here; the rehash runs on the next allocation so the
 	// pause keeps its length.
@@ -1635,7 +1842,7 @@ void ObjectHeap::CollectMarkSweepSTW(const char *reason)
 		        root_jni_ms, slots_before, free_before, live_bytes_before,
 		        live_objects_before, threshold_before, max_heap_bytes,
 		        live_bytes_before, freed_objects,
-		        freed_bytes, live_bytes.load(), live_objects, root_stacks,
+		        freed_bytes, live_bytes.load(), live_objects.load(), root_stacks,
 		        root_static_fields, root_classes, root_cp_entries,
 		        root_cp_strings, root_temp_slots, root_global_count,
 		        root_jni_envs, trigger_frame.c_str());
@@ -1680,7 +1887,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 		cycle_slots_before = objs.size();
 		cycle_free_before = free_indices.size();
 		cycle_live_bytes_before = live_bytes;
-		cycle_live_objects_before = live_objects;
+		cycle_live_objects_before = live_objects.load();
 		cycle_threshold_before = threshold;
 		ThreadStack *trigger_stack = Scheduler::CurrentStack();
 		if (!trigger_stack || !trigger_stack->DescribeTopFrame(cycle_trigger_frame))
@@ -1752,7 +1959,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 		// The slot table is pre-sized, so its size says nothing about the
 		// trace.  Pace the cycle on the last known live count instead: about
 		// sixteen pauses per collection, each bounded in time as well.
-		size_t budget = live_objects / 16;
+		size_t budget = live_objects.load() / 16;
 		if (budget < kMarkSliceMinObjects)
 		{
 			budget = kMarkSliceMinObjects;
@@ -1850,7 +2057,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 		sweep_ms = MillisecondsSince(sweep_start);
 
 		live_bytes = live;
-		live_objects = live_count;
+		live_objects.store(live_count);
 		// A large drop in live objects leaves the hash table oversized.  Only
 		// record the intent here; the rehash runs on the next allocation so
 		// the pause keeps its length.
@@ -1945,7 +2152,7 @@ void ObjectHeap::RunMarkPause(const char *reason)
 	        root_jni_ms, cycle_slots_before, cycle_free_before,
 	        cycle_live_bytes_before, cycle_live_objects_before,
 	        cycle_threshold_before, max_heap_bytes, cycle_live_bytes_before,
-	        freed_objects, freed_bytes, live_bytes.load(), live_objects, root_stacks,
+	        freed_objects, freed_bytes, live_bytes.load(), live_objects.load(), root_stacks,
 	        root_static_fields, root_classes, root_cp_entries,
 	        root_cp_strings, root_temp_slots, root_global_count,
 	        root_jni_envs, cycle_trigger_frame.c_str());
@@ -2473,7 +2680,7 @@ void ObjectHeap::CmsSweepScanLocked(size_t max_slots)
 		objs.Set(index, NULL);
 		free_indices.push_back(static_cast<OBJECT_REF>(index));
 		live_bytes -= bytes;
-		live_objects--;
+		live_objects.fetch_sub(1, std::memory_order_relaxed);
 		cms_sweep_freed_bytes += bytes;
 		cms_sweep_freed_objects++;
 	}
@@ -2527,7 +2734,7 @@ void ObjectHeap::CmsFinishSweepLocked()
 		        gc_runs, cms_sweep_ms, cms_swept_slots,
 		        cms_sweep_freed_objects, cms_sweep_freed_bytes,
 		        live_bytes.load(),
-		        live_objects, threshold.load(), ref_index.size(),
+		        live_objects.load(), threshold.load(), ref_index.size(),
 		        ref_index.capacity(), ref_index_shrinks);
 	}
 	DumpHeapHistogram();

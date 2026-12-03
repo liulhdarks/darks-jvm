@@ -248,6 +248,12 @@ public:
 	void EnterNative();
 	void ExitNative();
 
+	// True when the calling thread is a registered carrier that is not inside
+	// foreign code.  The next stop-the-world pause will wait for such a thread,
+	// so it may publish heap objects without VMLock; a bootstrap thread or one
+	// inside a native call gets no such guarantee.
+	bool WorkerAtSafepoint() const;
+
 	// Heap hooks.
 	void AddCoroutineRoots(lpCoroutine co);
 	void RemoveCoroutineRoots(lpCoroutine co);
