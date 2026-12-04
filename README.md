@@ -34,9 +34,9 @@ Linux and macOS.
   PetClinic 2.7.3 on the VM and smoke-checks a few pages.
 * Platforms: the same CMake sources build on Linux, macOS and Windows; Windows
   is supported with MinGW-w64/MSYS2 and MSVC 2015+, with `native.dll` next to
-  the launcher (see the build sections below). The macOS build has not yet been
-  run on a Mac.
-* Tests: `ctest` covers 194 tests in a default build and 216 with
+  the launcher (see the build sections below). The macOS build has been
+  compiled on a Mac (darwin) with Temurin 17 and its ctest suite run serially.
+* Tests: `ctest` covers 194 tests in a default Linux build and 216 with
   `-DDARKS_JVM_LLVM_JIT=ON`: unit tests plus Java 11 language/API/library,
   reflection, JNI, class loading, GC (CMS and mark-sweep), threading, JIT and
   LLVM-tier runs, and end-to-end examples.
@@ -163,8 +163,8 @@ ctest --test-dir build --output-on-failure
 The suite contains unit tests for the platform layer and class-file parsing
 plus program-level tests: Java 11 language/API/library, reflection, JNI, class
 loading, GC (CMS and mark-sweep), threading, JIT and LLVM-tier runs, and the
-example programs. A default build has 194 tests; `-DDARKS_JVM_LLVM_JIT=ON` adds
-the LLVM-tier comparisons for 216 tests in total.
+example programs. A default Linux build has 194 tests; `-DDARKS_JVM_LLVM_JIT=ON`
+adds the LLVM-tier comparisons for 216 tests in total.
 
 The all-in-one helper configures, builds and runs every check:
 
@@ -180,15 +180,15 @@ BUILD_DIR=build-asan DARKS_JVM_ASAN=ON scripts/verify.sh
 
 ## macOS notes
 
-The Linux build and the full test suite were verified on this branch. The macOS
-build uses the same sources and CMake logic (Apple Clang, `libnative.dylib`,
+The Linux build and the full test suite have been verified. The macOS build
+uses the same sources and CMake logic (Apple Clang, `libnative.dylib`,
 `@loader_path/../lib` RPATH, `-undefined dynamic_lookup` for the native library)
-but has not yet been run on a Mac. To test it:
+and has been built and tested on a Mac (darwin) with Temurin 17, including a
+serial run of the ctest suite. To reproduce it:
 
 ```bash
 git clone <repo-url> darks-jvm
 cd darks-jvm
-git checkout adapt/cross-platform
 brew install libffi cmake
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_PREFIX_PATH="$(brew --prefix libffi)"
