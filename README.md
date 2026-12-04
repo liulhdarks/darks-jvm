@@ -1,25 +1,45 @@
 # darks-jvm
 
 A small JVM written in C++ for learning purposes. Originally a Visual Studio 2010
-project for Windows; this branch adds a portable build so it also compiles and
-runs on Linux and macOS.
+project for Windows; it now builds portably, so it also compiles and runs on
+Linux and macOS.
 
-## What this branch changes
+## Supported features
 
-* CMake build for Linux, macOS and Windows (MSVC) with CTest integration.
-* Platform layer (`platform/platform.cpp`): UTF-8/UTF-16 conversion, path
-  separators, time, dynamic library loading and executable path.
-* Portable native-method dispatch using [libffi](https://sourceware.org/libffi/)
-  instead of Win32 x86 inline assembly. The assembly path is only compiled in
-  the MSVC build.
-* Fixed-width class-file types (`U1/U2/U4/U8`, `jint`) so the VM is correct on
-  LP64 platforms (Linux/macOS), where `long` is 64-bit.
-* Class path handling via `-cp`/`-classpath` and the `DARKS_JVM_CLASSPATH`
-  environment variable, using the platform path separator (`:` or `;`).
-* `--dump` command line option to print a parsed class file.
-* Bug fixes: freeing string literals, double free of `Utf8Constant`, wrong
-  `delete[]` on the source file, skipping unknown class attributes and using
-  `fopen("rb+")` for read-only files.
+* Class files and core library: class-file versions 45.0 to 55.0 (Java 1.0 to
+  11) and a small built-in library for the core packages (`java.lang`,
+  `java.util`, `java.io`, `java.nio`, `java.net`, `java.time`, ...), including
+  the common JDK 9-11 additions: `List.of`/`Set.of`/`Map.of`/`Map.ofEntries`,
+  `Collectors.toUnmodifiable*`, `Path.of`, `Files.readAllBytes`,
+  `Files.readString` and `InputStream.readAllBytes`.
+* Execution: a bytecode interpreter runs everything. Two optional JIT tiers can
+  be enabled: the lightweight threaded-code JIT (`DARKS_JVM_JIT=1`, off by
+  default) and the LLVM-backed tier built with `-DDARKS_JVM_LLVM_JIT=ON` (on by
+  default in such builds, `DARKS_JVM_LLVM_JIT=0` disables it at run time).
+  Instructions a tier does not handle fall back to the interpreter at the same
+  pc.
+* Garbage collection: non-moving mark-sweep heap. The default `cms` collector
+  traces and sweeps on a marker thread while the mutator runs (stop-the-world
+  only for the initial and final marks); `DARKS_JVM_GC_IMPL=marksweep` selects
+  the sliced stop-the-world collector, and `DARKS_JVM_GC=0` disables automatic
+  collection.
+* Threads: Java threads are coroutines scheduled onto a fixed pool of carrier
+  threads (M:N); blocking calls (`Thread.sleep`, `Thread.join`, `Object.wait`,
+  contended monitors) suspend the coroutine, not a carrier. The default is one
+  carrier per usable CPU (capped at 16); `DARKS_JVM_MP=N` selects a count, and
+  `DARKS_JVM_MP=1` (or `single`) keeps the deterministic single-thread mode.
+* Class path and JARs: `-cp`/`-classpath`, `DARKS_JVM_CLASSPATH`, and `-jar`
+  for executable (Spring Boot fat) jars.
+* Applications: `examples/spring-petclinic/run.sh` builds and runs Spring
+  PetClinic 2.7.3 on the VM and smoke-checks a few pages.
+* Platforms: the same CMake sources build on Linux, macOS and Windows; Windows
+  is supported with MinGW-w64/MSYS2 and MSVC 2015+, with `native.dll` next to
+  the launcher (see the build sections below). The macOS build has not yet been
+  run on a Mac.
+* Tests: `ctest` covers 194 tests in a default build and 216 with
+  `-DDARKS_JVM_LLVM_JIT=ON`: unit tests plus Java 11 language/API/library,
+  reflection, JNI, class loading, GC (CMS and mark-sweep), threading, JIT and
+  LLVM-tier runs, and end-to-end examples.
 
 ## Requirements
 
@@ -140,10 +160,11 @@ On Windows use `set DARKS_JVM_CLASSPATH=...` and `;` as the path separator.
 ctest --test-dir build --output-on-failure
 ```
 
-The suite contains one unit-test binary (54 assertions covering UTF-8
-conversion, path helpers and class-file parsing) plus end-to-end CLI tests:
-`--dump`, running `Hello`, the native `System.currentTimeMillis()` path,
-missing-class exit code 4, `DARKS_JVM_CLASSPATH`, `--version` and usage errors.
+The suite contains unit tests for the platform layer and class-file parsing
+plus program-level tests: Java 11 language/API/library, reflection, JNI, class
+loading, GC (CMS and mark-sweep), threading, JIT and LLVM-tier runs, and the
+example programs. A default build has 194 tests; `-DDARKS_JVM_LLVM_JIT=ON` adds
+the LLVM-tier comparisons for 216 tests in total.
 
 The all-in-one helper configures, builds and runs every check:
 
